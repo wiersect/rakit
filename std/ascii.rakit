@@ -24,3 +24,9 @@ pub fn to_upper(byte: u8) -> u8 {
     if is_alpha(byte) { return byte & ~CASE_BIT }
     return byte
 }
+
+// Space, horizontal tab, line feed, vertical tab, form feed and carriage return.
+pub fn is_space(byte: u8) -> bool {
+    if byte == SPACE { return true }
+    return between(byte, 9, 13)
+}

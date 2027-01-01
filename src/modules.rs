@@ -119,7 +119,8 @@ impl Loader {
                 "std.math" => include_str!("../std/math.rakit"),
                 "std.ascii" => include_str!("../std/ascii.rakit"),
                 "std.bits" => include_str!("../std/bits.rakit"),
-                // println is lowered directly to the Linux output helpers.
+                "std.bytes" => include_str!("../std/bytes.rakit"),
+                // The compiler lowers standard I/O directly to Linux helpers.
                 "std.io" => "",
                 _ => {
                     return Err(Diagnostic::new(

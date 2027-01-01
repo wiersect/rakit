@@ -207,20 +207,18 @@ impl<'s> Parser<'s, '_> {
         let array = self.take("[");
         let scalar = self.scalar()?;
         if array {
+            if self.current().text == "]" {
+                if !borrowed {
+                    return Err(Diagnostic::new(
+                        self.current().span,
+                        "a slice requires `&[T]` or `&mut [T]`, use `[T; N]` for a fixed array",
+                    ));
+                }
+                self.pos += 1;
+                return Ok(Type::Slice(scalar, mutable));
+            }
             self.expect(";")?;
-            let size = self.current();
-            let len = size
-                .text
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=MAX_ARRAY_LENGTH).contains(n))
-                .ok_or_else(|| {
-                    Diagnostic::new(
-                        size.span,
-                        format!("expected an array length from 1 to {MAX_ARRAY_LENGTH}"),
-                    )
-                })?;
-            self.pos += 1;
+            let len = self.array_length()?;
             self.expect("]")?;
             Ok(if borrowed {
                 Type::ArrayRef(scalar, len, mutable)
@@ -232,6 +230,23 @@ impl<'s> Parser<'s, '_> {
         } else {
             Ok(scalar.into())
         }
+    }
+
+    fn array_length(&mut self) -> Result<usize> {
+        let size = self.current();
+        let len = size
+            .text
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_ARRAY_LENGTH).contains(n))
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    size.span,
+                    format!("expected an array length from 1 to {MAX_ARRAY_LENGTH}"),
+                )
+            })?;
+        self.pos += 1;
+        Ok(len)
     }
 
     // The caller consumes the opening delimiter. All lists allow a trailing comma.
@@ -363,9 +378,13 @@ impl<'s> Parser<'s, '_> {
         Ok(body)
     }
 
+    fn is_io(&self, name: &str) -> bool {
+        name == "io" || self.aliases.get(name) == Some(&"std.io")
+    }
+
     fn simple_statement(&mut self) -> Result<StmtKind> {
         let token = self.current();
-        if (token.text == "io" || self.aliases.get(token.text) == Some(&"std.io"))
+        if self.is_io(token.text)
             && self.tokens[self.pos + 1].text == "."
             && self.tokens[self.pos + 2].text == "println"
             && self.tokens[self.pos + 3].text == "("
@@ -446,10 +465,7 @@ impl<'s> Parser<'s, '_> {
                 span: self.span_from(start),
             });
             if self.take("[") {
-                let (index, index_height) = self.expr(0, depth + 1)?;
-                self.expect("]")?;
-                height = height.max(index_height) + 1;
-                kind = ExprKind::Index(base, Box::new(index));
+                (kind, height) = self.subscript(base, depth, height)?;
             } else {
                 self.expect(".")?;
                 height += 1;
@@ -513,6 +529,62 @@ impl<'s> Parser<'s, '_> {
         ))
     }
 
+    // The opening bracket is consumed. A single expression denotes an
+    // index, while either endpoint can be omitted around a range token.
+    fn subscript(
+        &mut self,
+        base: Box<Expr>,
+        depth: usize,
+        mut height: usize,
+    ) -> Result<(ExprKind, usize)> {
+        let low = if self.current().text == ".." {
+            None
+        } else {
+            let (index, h) = self.expr(0, depth + 1)?;
+            height = height.max(h);
+            if self.take("]") {
+                return Ok((ExprKind::Index(base, Box::new(index)), height + 1));
+            }
+            Some(Box::new(index))
+        };
+        self.expect("..")?;
+        let high = if self.current().text == "]" {
+            None
+        } else {
+            let (end, h) = self.expr(0, depth + 1)?;
+            height = height.max(h);
+            Some(Box::new(end))
+        };
+        self.expect("]")?;
+        Ok((ExprKind::Range(base, low, high), height + 1))
+    }
+
+    fn array_literal(&mut self, depth: usize) -> Result<(ExprKind, usize)> {
+        if self.current().text == "]" {
+            return Err(self.expected("at least one array element"));
+        }
+        let (first, mut height) = self.expr(0, depth + 1)?;
+        if self.take(";") {
+            let len = self.array_length()?;
+            self.expect("]")?;
+            return Ok((ExprKind::Repeat(Box::new(first), len), height + 1));
+        }
+        let mut items = vec![first];
+        while self.take(",") && self.current().text != "]" {
+            if items.len() == MAX_ARRAY_LENGTH {
+                return Err(Diagnostic::new(
+                    self.current().span,
+                    format!("an array literal must contain 1 to {MAX_ARRAY_LENGTH} elements"),
+                ));
+            }
+            let (item, h) = self.expr(0, depth + 1)?;
+            height = height.max(h);
+            items.push(item);
+        }
+        self.expect("]")?;
+        Ok((ExprKind::Array(items), height + 1))
+    }
+
     fn prefix(&mut self, depth: usize) -> Result<(ExprKind, usize)> {
         let token = self.current();
         if token.kind == Kind::Eof {
@@ -525,16 +597,7 @@ impl<'s> Parser<'s, '_> {
                 self.expect(")")?;
                 Ok((inner.kind, height + 1))
             }
-            "[" => {
-                let (items, height) = self.expr_list("]", depth)?;
-                if !(1..=MAX_ARRAY_LENGTH).contains(&items.len()) {
-                    return Err(Diagnostic::new(
-                        self.span_from(token.span.start),
-                        format!("an array literal must contain 1 to {MAX_ARRAY_LENGTH} elements"),
-                    ));
-                }
-                Ok((ExprKind::Array(items), height))
-            }
+            "[" => self.array_literal(depth),
             "-" | "!" | "~" | "*" | "&" => {
                 let mutable = token.text == "&" && self.take("mut");
                 let (arg, height) = self.expr(CAST_PRECEDENCE + 1, depth + 1)?;
@@ -575,9 +638,9 @@ impl<'s> Parser<'s, '_> {
         }
     }
 
-    fn expr_list(&mut self, end: &str, depth: usize) -> Result<(Vec<Expr>, usize)> {
+    fn arguments(&mut self, depth: usize) -> Result<(Vec<Expr>, usize)> {
         let mut height = 1;
-        let items = self.list(end, |p| {
+        let items = self.list(")", |p| {
             let (arg, h) = p.expr(0, depth + 1)?;
             height = height.max(h + 1);
             Ok(arg)
@@ -612,6 +675,16 @@ impl<'s> Parser<'s, '_> {
 
     fn named_expr(&mut self, token: Token<'s>, depth: usize) -> Result<(ExprKind, usize)> {
         let dotted = self.current().text == ".";
+        if dotted
+            && self.is_io(token.text)
+            && matches!(self.tokens[self.pos + 1].text, "read" | "write")
+            && self.tokens[self.pos + 2].text == "("
+        {
+            let name = format!("std.io.{}", self.tokens[self.pos + 1].text);
+            self.pos += 3;
+            let (args, height) = self.arguments(depth)?;
+            return Ok((ExprKind::Call(name, args), height));
+        }
         let builtin = dotted
             && matches!(
                 (token.text, self.tokens[self.pos + 1].text),
@@ -684,7 +757,7 @@ impl<'s> Parser<'s, '_> {
         };
 
         self.expect("(")?;
-        let (args, height) = self.expr_list(")", depth)?;
+        let (args, height) = self.arguments(depth)?;
         let kind = if let Some(op) = wrap {
             let [a, b] = args.try_into().map_err(|_: Vec<Expr>| {
                 Diagnostic::new(
@@ -1109,6 +1182,138 @@ mod tests {
     }
 
     #[test]
+    fn slices_and_fixed_array_references_are_distinct() {
+        let module = parse(
+            "fn copy(src: &[u8], dst: &mut [i16], fixed: &[bool; 4]) -> i32 {
+                let prefix: &[u8] = &src[..2]
+                let suffix: &mut [i16] = &mut dst[1..]
+                return prefix.len
+            }",
+        )
+        .unwrap();
+        let f = &module.functions[0];
+        assert_eq!(f.params[0].1, Type::Slice(Scalar::U8, false));
+        assert_eq!(f.params[1].1, Type::Slice(Scalar::I16, true));
+        assert_eq!(f.params[2].1, Type::ArrayRef(Scalar::Bool, 4, false));
+        assert!(matches!(
+            f.body[0].kind,
+            StmtKind::Let(_, Some(Type::Slice(Scalar::U8, false)), _)
+        ));
+        assert!(matches!(
+            f.body[1].kind,
+            StmtKind::Let(_, Some(Type::Slice(Scalar::I16, true)), _)
+        ));
+        for ty in ["[u8]", "mut [i16]", "&[]", "&[&u8]", "&[u8;]", "&[[i8; 2]]"] {
+            assert!(
+                parse(&format!("fn f(a: {ty}) -> i32 {{ return 0 }}")).is_err(),
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_endpoints_are_optional_and_bind_before_borrow() {
+        for (range, low, high) in [
+            ("[..]", false, false),
+            ("[i..]", true, false),
+            ("[..a.len]", false, true),
+            ("[i + 1..a.len - 1]", true, true),
+        ] {
+            let value = returned(&format!("&mut a{range}"));
+            let ExprKind::Borrow(true, target) = value.kind else {
+                panic!("expected an exclusive borrow")
+            };
+            let ExprKind::Range(base, start, end) = target.kind else {
+                panic!("expected a range")
+            };
+            assert!(matches!(base.kind, ExprKind::Var(name) if name == "a"));
+            assert_eq!(start.is_some(), low);
+            assert_eq!(end.is_some(), high);
+        }
+        assert!(matches!(returned("a[i + 1]").kind, ExprKind::Index(..)));
+        assert!(matches!(returned("a.len").kind, ExprKind::Len(_)));
+        for range in [
+            "[]",
+            "[.]",
+            "[...]",
+            "[0..=1]",
+            "[..1..]",
+            "[1..2..3]",
+            "[..,]",
+        ] {
+            assert!(
+                parse(&format!("fn f() -> i32 {{ let s = &a{range} }}")).is_err(),
+                "{range}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_literals_preserve_one_initializer_and_a_decimal_count() {
+        let ExprKind::Repeat(init, 65_536) = returned("[next(1) + 2; 65536]").kind else {
+            panic!("expected a repeated initializer");
+        };
+        binary(*init, Binary::Add);
+        assert!(matches!(returned("[true; 1]").kind, ExprKind::Repeat(_, 1)));
+        assert!(matches!(returned("[1,]").kind, ExprKind::Array(items) if items.len() == 1));
+        for count in [
+            "",
+            "0",
+            "65537",
+            "0x10",
+            "size",
+            "-1",
+            "1 + 1",
+            "3,",
+            "18446744073709551616",
+        ] {
+            assert!(
+                parse(&format!("fn f() -> i32 {{ let a = [0; {count}] }}")).is_err(),
+                "{count}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_io_calls_use_canonical_names_and_preserve_fields() {
+        let tokens = crate::lexer::lex(
+            "fn f() -> i32 {
+                var bytes: [u8; 12] = [0; 12]
+                let n = stream.read(&mut bytes[..])
+                io.write(&bytes[..n])
+                stream.println(n)
+                return n
+            }",
+        )
+        .unwrap();
+        let module = parse_tokens(
+            tokens,
+            0,
+            &HashMap::new(),
+            &HashMap::from([("stream", "std.io")]),
+        )
+        .unwrap();
+        let body = &module.functions[0].body;
+        let StmtKind::Let(_, _, read) = &body[1].kind else {
+            panic!()
+        };
+        assert!(matches!(&read.kind, ExprKind::Call(name, args)
+            if name == "std.io.read" && args.len() == 1));
+        let StmtKind::Call(write) = &body[2].kind else {
+            panic!()
+        };
+        assert!(matches!(&write.kind, ExprKind::Call(name, args)
+            if name == "std.io.write" && args.len() == 1));
+        assert!(matches!(body[3].kind, StmtKind::PrintValue(_)));
+        assert!(
+            matches!(returned("io.read").kind, ExprKind::Field(_, field) if field.text == "read")
+        );
+        assert!(
+            matches!(returned("io.write").kind, ExprKind::Field(_, field) if field.text == "write")
+        );
+    }
+
+    #[test]
     fn array_and_reference_syntax() {
         let functions = parse(
             "fn f(x: &i32, y: &mut u32, a: &[bool; 1], b: &mut [i32; 65536]) -> i32 {
@@ -1271,6 +1476,9 @@ mod tests {
             format!("{}0", "&".repeat(10_000)),
             format!("{}0", "[".repeat(10_000)),
             format!("a{}", "[0]".repeat(10_000)),
+            format!("a{}", "[..]".repeat(10_000)),
+            format!("{}0", "a[..".repeat(10_000)),
+            format!("{}0", "io.read(".repeat(10_000)),
             format!("a{}", ".len".repeat(10_000)),
             format!("a{}", ".field".repeat(10_000)),
             format!("a{}", " as i32".repeat(10_000)),

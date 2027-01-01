@@ -3,6 +3,7 @@
 
 mod arithmetic;
 mod output;
+mod sequences;
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -31,13 +32,39 @@ fn count(ty: Type) -> &'static str {
     }
 }
 
-fn argument_register(index: usize, ty: Type) -> &'static str {
-    match ty.bytes() {
+fn argument_register(index: usize, width: usize) -> &'static str {
+    match width {
         1 => ["dil", "sil", "dl", "cl", "r8b", "r9b"][index],
         2 => ["di", "si", "dx", "cx", "r8w", "r9w"][index],
         4 => ["edi", "esi", "edx", "ecx", "r8d", "r9d"][index],
         8 => ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][index],
         _ => unreachable!(),
+    }
+}
+
+/// Apply the same argument expansion at call sites and function entries.
+/// A slice occupies consecutive registers for its address and element count.
+fn arguments(
+    slots: impl IntoIterator<Item = Slot>,
+    types: &[Type],
+    offsets: &[usize],
+    mut visit: impl FnMut(&'static str, usize),
+) {
+    let mut index = 0;
+    for slot in slots {
+        let ty = types[slot];
+        let offset = offsets[slot];
+        if matches!(ty, Type::Slice(..)) {
+            visit(argument_register(index, 8), offset);
+            visit(
+                argument_register(index + 1, 4),
+                sequences::length_offset(offset),
+            );
+            index += 2;
+        } else {
+            visit(argument_register(index, ty.bytes()), offset);
+            index += 1;
+        }
     }
 }
 
@@ -106,6 +133,7 @@ fn slot_offsets<'a>(slots: &'a [Type], layouts: &'a [Layout]) -> impl Iterator<I
         let (size, alignment) = match ty {
             Type::Struct(id) => (layouts[id].size, layouts[id].align),
             Type::Array(s, _) => (ty.bytes(), s.bytes()),
+            Type::Slice(..) => (ty.bytes(), 8),
             _ => (ty.bytes(), ty.bytes()),
         };
         *used = used
@@ -219,10 +247,9 @@ fn emit_function(
     if frame != 0 {
         writeln!(out, "    sub rsp, {frame}").unwrap();
     }
-    for i in 0..f.params {
-        let reg = argument_register(i, f.slots[i]);
-        writeln!(out, "    mov [rbp - {}], {reg}", offset(i)).unwrap();
-    }
+    arguments(0..f.params, &f.slots, &offsets, |reg, pos| {
+        writeln!(out, "    mov [rbp - {pos}], {reg}").unwrap();
+    });
 
     for (index, inst) in f.body.iter().enumerate() {
         match *inst {
@@ -234,6 +261,9 @@ fn emit_function(
                 for (i, &src) in values.iter().enumerate() {
                     copy_scalar(out, f.slots[src], offset(src), offset(dst) - i * stride);
                 }
+            }
+            Inst::Repeat(dst, value) => {
+                sequences::repeat(out, f.slots[dst], offset(dst), offset(value))
             }
             Inst::InitStruct(dst, ref fields) => {
                 for &(field, src) in fields {
@@ -256,18 +286,31 @@ fn emit_function(
                 writeln!(out, "    mov [rbp - {}], rax", offset(dst)).unwrap();
             }
             Inst::IndexAddr(dst, base, subscript) => {
-                let ty = f.slots[base];
-                let len = ty
-                    .len()
-                    .expect("indexed base must be an array or array reference");
-                // An unsigned comparison also rejects negative signed indices.
-                writeln!(out, "    mov eax, [rbp - {}]", offset(subscript)).unwrap();
-                writeln!(out, "    cmp eax, {len}\n    jae rakit_bounds").unwrap();
-                let op = if ty.is_ref() { "mov" } else { "lea" };
-                writeln!(out, "    {op} rcx, [rbp - {}]", offset(base)).unwrap();
-                let stride = ty.element().unwrap().bytes();
-                writeln!(out, "    lea rax, [rcx + rax * {stride}]").unwrap();
-                writeln!(out, "    mov [rbp - {}], rax", offset(dst)).unwrap();
+                sequences::index(
+                    out,
+                    f.slots[base],
+                    offset(base),
+                    offset(subscript),
+                    offset(dst),
+                );
+            }
+            Inst::Slice(dst, base, start, end) => {
+                sequences::slice(
+                    out,
+                    f.slots[base],
+                    offset(base),
+                    offset(start),
+                    offset(end),
+                    offset(dst),
+                );
+            }
+            Inst::Len(dst, base) => {
+                copy_scalar(
+                    out,
+                    Type::I32,
+                    sequences::length_offset(offset(base)),
+                    offset(dst),
+                );
             }
             Inst::Load(dst, ptr) => {
                 let a = accumulator(f.slots[dst]);
@@ -297,16 +340,17 @@ fn emit_function(
                 writeln!(out, "    mov [rbp - {}], {result}", offset(dst)).unwrap();
             }
             Inst::Call(dst, ref callee, ref args) => {
-                for (i, &arg) in args.iter().enumerate() {
-                    let reg = argument_register(i, f.slots[arg]);
-                    writeln!(out, "    mov {reg}, [rbp - {}]", offset(arg)).unwrap();
-                }
+                arguments(args.iter().copied(), &f.slots, &offsets, |reg, pos| {
+                    writeln!(out, "    mov {reg}, [rbp - {pos}]").unwrap();
+                });
                 writeln!(out, "    call {}", symbols[callee.as_str()]).unwrap();
                 let result = accumulator(f.slots[dst]);
                 writeln!(out, "    mov [rbp - {}], {result}", offset(dst)).unwrap();
             }
             Inst::PrintText(ref text) => output.text(out, text),
             Inst::PrintValue(slot) => output.value(out, f.slots[slot], offset(slot)),
+            Inst::Read(dst, slice) => output.read(out, offset(slice), offset(dst)),
+            Inst::Write(dst, slice) => output.write(out, offset(slice), offset(dst)),
             Inst::Return(src) => {
                 let result = accumulator(f.slots[src]);
                 writeln!(out, "    mov {result}, [rbp - {}]", offset(src)).unwrap();
@@ -373,6 +417,55 @@ mod tests {
             frame_size(&[Type::Array(Scalar::I32, usize::MAX)], &[]),
             usize::MAX
         );
+    }
+
+    #[test]
+    fn slices_use_aligned_pointer_count_pairs_in_mixed_calls() {
+        let slots = [
+            Type::U8,
+            Type::Slice(Scalar::U8, false),
+            Type::U64,
+            Type::Slice(Scalar::I32, true),
+        ];
+        let offsets: Vec<_> = slot_offsets(&slots, &[]).collect();
+        assert_eq!(offsets, [1, 24, 32, 48]);
+        let mut parts = Vec::new();
+        super::arguments(0..slots.len(), &slots, &offsets, |reg, offset| {
+            parts.push((reg, offset));
+        });
+        assert_eq!(
+            parts,
+            [
+                ("dil", 1),
+                ("rsi", 24),
+                ("edx", 16),
+                ("rcx", 32),
+                ("r8", 48),
+                ("r9d", 40),
+            ]
+        );
+    }
+
+    #[test]
+    fn byte_io_only_emits_the_helpers_it_calls() {
+        for (body, read, write) in [
+            ("return 0", false, false),
+            ("return io.read(&mut data[..])", true, false),
+            ("return io.write(&data[..])", false, true),
+            (
+                "let n = io.read(&mut data[..]) return io.write(&data[..n])",
+                true,
+                true,
+            ),
+        ] {
+            let source =
+                format!("fn main() -> i32 {{ var data: [u8; 65536] = [0; 65536] {body} }}");
+            let asm = compile(&source).unwrap().assembly();
+            assert_eq!(asm.contains("\nrakit_read:"), read);
+            assert_eq!(asm.contains("\nrakit_write:"), write);
+            assert!(!asm.contains("\nrakit_print_integer:"));
+            assert_eq!(asm.matches("rep stosb").count(), 1);
+        }
     }
 
     #[test]

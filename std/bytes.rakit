@@ -1,0 +1,39 @@
+// Return a zero-based position within the slice, or -1 if absent.
+pub fn find(data: &[u8], needle: u8) -> i32 {
+    var i = 0
+    while i < data.len {
+        if data[i] == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn count(data: &[u8], needle: u8) -> i32 {
+    var matches = 0
+    var i = 0
+    while i < data.len {
+        if data[i] == needle { matches = matches + 1 }
+        i = i + 1
+    }
+    return matches
+}
+
+pub fn equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len != right.len { return false }
+    var i = 0
+    while i < left.len {
+        if left[i] != right[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Set every byte to value and return the number written.
+pub fn fill(data: &mut [u8], value: u8) -> i32 {
+    var i = 0
+    while i < data.len {
+        data[i] = value
+        i = i + 1
+    }
+    return i
+}

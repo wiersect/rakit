@@ -1,6 +1,6 @@
 //! Rules for owned stack slots, array moves and lexically scoped references.
 use super::{Binding, Checker, Loan, Result};
-use crate::ast::{Expr, ExprKind, Name, Type, Unary};
+use crate::ast::{Expr, ExprKind, Name, Type};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Inst, Slot};
 use std::collections::HashSet;
@@ -70,6 +70,7 @@ impl<'a> Checker<'a> {
                 self.reference(value, false)?
             }
             ExprKind::Array(elements) => self.array(elements, annotation, value.span)?,
+            ExprKind::Repeat(item, n) => self.repeat(item, *n, annotation, value.span)?,
             ExprKind::Struct(id, fields) => self.init_struct(*id, fields, value.span)?,
             ExprKind::Var(_)
                 if matches!(self.hint(value), Some(Type::Array(..) | Type::Struct(_))) =>
@@ -172,33 +173,6 @@ impl<'a> Checker<'a> {
         Ok((ptr, slot))
     }
 
-    fn array(&mut self, elements: &[Expr], annotation: Option<Type>, span: Span) -> Result<Slot> {
-        let element = if let Some(Type::Array(s, len)) = annotation {
-            if len != elements.len() {
-                return Err(Diagnostic::new(
-                    span,
-                    format!("expected {len} array elements, found {}", elements.len()),
-                ));
-            }
-            Type::from(s)
-        } else {
-            elements
-                .iter()
-                .find_map(|item| self.hint(item))
-                .unwrap_or(Type::I32)
-        };
-        let scalar = element
-            .scalar()
-            .ok_or_else(|| Diagnostic::new(span, "array elements must be scalars"))?;
-        let mut values = Vec::with_capacity(elements.len());
-        for item in elements {
-            values.push(self.expr(item, Some(element))?);
-        }
-        let dst = self.slot(Type::Array(scalar, elements.len()));
-        self.ir.body.push(Inst::InitArray(dst, values));
-        Ok(dst)
-    }
-
     pub(super) fn read_binding(&mut self, expr: &Expr) -> Result<Slot> {
         let (_, binding) = self.place(expr)?;
         self.access(binding.slot, false, expr.span)?;
@@ -269,7 +243,10 @@ impl<'a> Checker<'a> {
                 if ty.is_ref() {
                     let exclusive = matches!(
                         ty,
-                        Type::Ref(_, true) | Type::ArrayRef(_, _, true) | Type::StructRef(_, true)
+                        Type::Ref(_, true)
+                            | Type::ArrayRef(_, _, true)
+                            | Type::StructRef(_, true)
+                            | Type::Slice(_, true)
                     );
                     self.access(binding.slot, exclusive, expr.span)?;
                     self.loans.push(Loan {
@@ -288,6 +265,9 @@ impl<'a> Checker<'a> {
         let (ptr, owner) = match &target.kind {
             ExprKind::Field(base, name) => self.field_address(base, name, exclusive)?,
             ExprKind::Index(base, index) => self.index_address(base, index, exclusive)?,
+            ExprKind::Range(base, start, end) => {
+                self.slice(base, start.as_deref(), end.as_deref(), exclusive)?
+            }
             ExprKind::Var(_) => {
                 let (name, binding) = self.place(target)?;
                 let owner = binding.slot;
@@ -351,53 +331,5 @@ impl<'a> Checker<'a> {
         let dst = self.slot(s.into());
         self.ir.body.push(Inst::Load(dst, ptr));
         dst
-    }
-
-    pub(super) fn index_address(
-        &mut self,
-        base: &Expr,
-        index: &Expr,
-        write: bool,
-    ) -> Result<(Slot, Slot)> {
-        let (_, binding) = self.place(base)?;
-        let slot = binding.slot;
-        let (element, len, writable) = match self.ir.slots[slot] {
-            Type::Array(s, n) => (s, n, binding.mutable),
-            Type::ArrayRef(s, n, mutable) => (s, n, mutable),
-            _ => {
-                return Err(Diagnostic::new(
-                    base.span,
-                    "indexing requires an array or array reference",
-                ))
-            }
-        };
-        if write && !writable {
-            return Err(Diagnostic::new(
-                base.span,
-                "cannot modify an immutable array or a shared array reference",
-            ));
-        }
-        self.access(slot, write, base.span)?;
-        let outside = match &index.kind {
-            ExprKind::Int(n) => *n >= len as u64,
-            ExprKind::Unary(Unary::Neg, n) => matches!(n.kind, ExprKind::Int(m) if m != 0),
-            _ => false,
-        };
-        if outside {
-            return Err(Diagnostic::new(
-                index.span,
-                format!("index out of bounds for array of length {len}"),
-            ));
-        }
-        let i = self.expr(index, None)?;
-        if !matches!(self.ir.slots[i], Type::I32 | Type::U32) {
-            return Err(Diagnostic::new(
-                index.span,
-                "array index must be i32 or u32",
-            ));
-        }
-        let ptr = self.slot(Type::Ref(element, write));
-        self.ir.body.push(Inst::IndexAddr(ptr, slot, i));
-        Ok((ptr, slot))
     }
 }

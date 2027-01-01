@@ -1,11 +1,12 @@
 //! Resolve names, check types and control flow, and lower into typed slots.
-use crate::ast::{self, Binary, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
+use crate::ast::{self, Binary, Expr, ExprKind, Name, Scalar, Stmt, StmtKind, Type, Unary};
 use crate::constants::Value;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Function, Inst, Label, Slot};
 use crate::layout::Layout;
 use std::collections::{HashMap, HashSet};
 
+mod sequences;
 mod storage;
 
 #[derive(Clone, Copy)]
@@ -47,7 +48,9 @@ pub fn lower(
                 "functions must return a scalar value, references, arrays and structs cannot escape",
             ));
         }
+        let mut registers = 0;
         for (param, ty) in &function.params {
+            registers += if matches!(ty, Type::Slice(..)) { 2 } else { 1 };
             if matches!(ty, Type::Struct(_)) {
                 return Err(Diagnostic::new(
                     param.span,
@@ -61,10 +64,10 @@ pub fn lower(
                 ));
             }
         }
-        if function.params.len() > 6 {
+        if registers > 6 {
             return Err(Diagnostic::new(
                 name.span,
-                "a function can take at most six parameters",
+                "a function can use at most six argument registers, each slice uses two",
             ));
         }
     }
@@ -311,7 +314,13 @@ impl<'a> Checker<'a> {
                 _ => None,
             },
             ExprKind::Index(e, _) => self.hint(e)?.element().map(Type::from),
-            ExprKind::Array(_) | ExprKind::Borrow(..) => None,
+            ExprKind::Array(_)
+            | ExprKind::Repeat(..)
+            | ExprKind::Range(..)
+            | ExprKind::Borrow(..) => None,
+            ExprKind::Call(name, _) if matches!(name.as_str(), "std.io.read" | "std.io.write") => {
+                Some(Type::I32)
+            }
             ExprKind::Call(name, _) => self.functions.get(name.as_str()).map(|f| f.result),
             ExprKind::Binary(op, _, _) if op.is_comparison() => Some(Type::Bool),
             ExprKind::Binary(_, left, right) => self.hint(left).or_else(|| self.hint(right)),
@@ -395,16 +404,19 @@ impl<'a> Checker<'a> {
             ExprKind::Len(base) => {
                 let (_, binding) = self.place(base)?;
                 self.access(binding.slot, false, base.span)?;
-                let len = self.ir.slots[binding.slot].len().ok_or_else(|| {
-                    Diagnostic::new(span, ".len requires an array or array reference")
-                })?;
-                self.constant(Type::I32, len as u64)
+                self.length(binding.slot, span)?
             }
             ExprKind::Deref(ptr) => {
                 let slot = self.deref(ptr, false)?;
                 self.load(slot)
             }
-            ExprKind::Array(_) => {
+            ExprKind::Range(..) => {
+                return Err(Diagnostic::new(
+                    span,
+                    "borrow a range with & or &mut to create a slice",
+                ))
+            }
+            ExprKind::Array(_) | ExprKind::Repeat(..) => {
                 return Err(Diagnostic::new(
                     span,
                     "an array literal must initialize a binding",
@@ -415,6 +427,28 @@ impl<'a> Checker<'a> {
                     span,
                     "use a borrow in a reference binding or function argument",
                 ))
+            }
+            ExprKind::Call(name, args)
+                if matches!(name.as_str(), "std.io.read" | "std.io.write") =>
+            {
+                let [arg] = args.as_slice() else {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("'{name}' expects one byte slice"),
+                    ));
+                };
+                let reading = name == "std.io.read";
+                let base = self.loans.len();
+                let buf = self.reference(arg, true)?;
+                self.require(buf, Some(Type::Slice(Scalar::U8, reading)), arg.span)?;
+                self.loans.truncate(base);
+                let dst = self.slot(Type::I32);
+                self.ir.body.push(if reading {
+                    Inst::Read(dst, buf)
+                } else {
+                    Inst::Write(dst, buf)
+                });
+                dst
             }
             ExprKind::Call(name, args) => {
                 let Some(&callee) = self.functions.get(name.as_str()) else {

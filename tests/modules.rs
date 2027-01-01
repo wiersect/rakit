@@ -332,3 +332,69 @@ fn import_depth_includes_cached_dependencies_in_either_order() {
         }
     }
 }
+
+#[test]
+fn byte_helpers_use_slice_relative_offsets_and_modify_only_the_selected_region() {
+    let source = "
+        import std.bytes as b
+        import std.ascii
+        fn main() -> i32 {
+            var buf: [u8; 6] = [42, 0, 255, 0, 255, 7]
+            io.println(b.find(&buf[1..], 255))
+            io.println(b.find(&buf[1..], 42))
+            io.println(b.find(&buf[2..2], 0))
+            io.println(b.count(&buf[..4], 255))
+            io.println(b.count(&buf[..0], 0))
+            io.println(b.equal(&buf[1..3], &buf[3..5]))
+            io.println(b.equal(&buf[1..3], &buf[1..2]))
+            io.println(b.equal(&buf[1..3], &buf[2..4]))
+            io.println(b.equal(&buf[..0], &buf[6..]))
+            io.println(b.fill(&mut buf[1..5], 0))
+            io.println(b.fill(&mut buf[6..], 42))
+            io.println(b.count(&buf[..], 0))
+            io.println(buf[0])
+            io.println(buf[5])
+            var i = 0
+            while i < 256 {
+                if ascii.is_space(i as u8) { io.println(i) }
+                i = i + 1
+            }
+            return 0
+        }
+    ";
+    compile(source).unwrap();
+    native::expect_program(
+        source,
+        0,
+        "1\n-1\n-1\n1\n0\ntrue\nfalse\nfalse\ntrue\n4\n0\n4\n42\n7\n9\n10\n11\n12\n13\n32\n",
+    );
+}
+
+#[test]
+fn local_read_and_write_functions_keep_their_own_signatures() {
+    let dir = project(&[
+        (
+            "main.rakit",
+            "
+            import appdata as stream
+            import std.io as console
+            const END: i32 = stream.LIMIT
+            fn main() -> i32 {
+                let a = [stream.read(); 4]
+                console.println(stream.write(&a[1..END]))
+                return 0
+            }
+        ",
+        ),
+        (
+            "appdata.rakit",
+            "
+            pub const LIMIT: i32 = 3
+            pub fn read() -> i16 { return 7 }
+            pub fn write(xs: &[i16]) -> i32 { return (xs[0] as i32) + xs.len }
+        ",
+        ),
+    ]);
+    compile_file(dir.0.join("app/main.rakit")).unwrap();
+    run(&dir, "9\n");
+}

@@ -27,6 +27,7 @@ pub enum Type {
     Array(Scalar, usize),
     Ref(Scalar, bool),
     ArrayRef(Scalar, usize, bool),
+    Slice(Scalar, bool),
     Struct(usize),
     StructRef(usize, bool),
 }
@@ -67,6 +68,7 @@ impl Type {
         match self {
             Self::Array(element, n) => element.bytes().saturating_mul(n),
             Self::Struct(_) => unreachable!("struct size requires a layout"),
+            Self::Slice(..) => 16,
             _ if self.is_ref() => 8,
             _ => self.scalar().unwrap().bytes(),
         }
@@ -105,7 +107,7 @@ impl Type {
     pub fn is_ref(self) -> bool {
         matches!(
             self,
-            Self::Ref(..) | Self::ArrayRef(..) | Self::StructRef(..)
+            Self::Ref(..) | Self::ArrayRef(..) | Self::StructRef(..) | Self::Slice(..)
         )
     }
 
@@ -118,7 +120,7 @@ impl Type {
 
     pub fn element(self) -> Option<Scalar> {
         match self {
-            Self::Array(s, _) | Self::ArrayRef(s, _, _) => Some(s),
+            Self::Array(s, _) | Self::ArrayRef(s, _, _) | Self::Slice(s, _) => Some(s),
             _ => None,
         }
     }
@@ -229,6 +231,8 @@ pub enum ExprKind {
     AlignOf(usize),
     OffsetOf(usize, Name),
     Array(Vec<Expr>),
+    Repeat(Box<Expr>, usize),
+    Range(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>),
     Index(Box<Expr>, Box<Expr>),
     Len(Box<Expr>),
     Borrow(bool, Box<Expr>),
@@ -256,6 +260,7 @@ impl std::fmt::Display for Type {
             Type::Struct(id) => write!(f, "struct#{id}"),
             Type::StructRef(id, m) => write!(f, "&{}struct#{id}", if m { "mut " } else { "" }),
             Type::Array(s, n) => write!(f, "[{}; {n}]", Type::from(s)),
+            Type::Slice(s, m) => write!(f, "&{}[{}]", if m { "mut " } else { "" }, Type::from(s)),
             Type::Ref(s, m) => write!(f, "&{}{}", if m { "mut " } else { "" }, Type::from(s)),
             Type::ArrayRef(s, n, m) => {
                 write!(f, "&{}{}", if m { "mut " } else { "" }, Type::Array(s, n))

@@ -1,0 +1,23 @@
+import std.ascii
+import std.io as stream
+
+// Only ASCII letters change. Preserve other bytes, including line endings.
+fn uppercase(data: &mut [u8]) -> i32 {
+    var i = 0
+    while i < data.len {
+        data[i] = ascii.to_upper(data[i])
+        i = i + 1
+    }
+    return i
+}
+
+fn main() -> i32 {
+    var buffer: [u8; 4096] = [0; 4096]
+    while true {
+        let n = stream.read(&mut buffer[..])
+        if n == 0 { break }
+        uppercase(&mut buffer[..n])
+        stream.write(&buffer[..n])
+    }
+    return 0
+}

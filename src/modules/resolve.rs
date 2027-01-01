@@ -152,7 +152,11 @@ impl Scope<'_> {
         match &mut expr.kind {
             Var(name) => self.reference(name, false, expr.span)?,
             Call(name, args) => {
-                self.reference(name, true, expr.span)?;
+                // The parser canonicalizes both the intrinsic io name and
+                // explicit aliases of std.io before name resolution.
+                if !matches!(name.as_str(), "std.io.read" | "std.io.write") {
+                    self.reference(name, true, expr.span)?;
+                }
                 for arg in args {
                     self.expression(arg)?;
                 }
@@ -167,11 +171,18 @@ impl Scope<'_> {
                     self.expression(item)?;
                 }
             }
+            Range(base, start, end) => {
+                self.expression(base)?;
+                for bound in start.iter_mut().chain(end) {
+                    self.expression(bound)?;
+                }
+            }
             Index(left, right) | Binary(_, left, right) => {
                 self.expression(left)?;
                 self.expression(right)?;
             }
             Field(value, _)
+            | Repeat(value, _)
             | Len(value)
             | Borrow(_, value)
             | Deref(value)

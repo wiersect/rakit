@@ -20,6 +20,9 @@ pub enum Inst {
     Copy(Slot, Slot),
     Cast(Slot, Slot),
     InitArray(Slot, Vec<Slot>),
+    Repeat(Slot, Slot),
+    Slice(Slot, Slot, Slot, Slot),
+    Len(Slot, Slot),
     Address(Slot, Slot),
     IndexAddr(Slot, Slot, Slot),
     Load(Slot, Slot),
@@ -29,6 +32,8 @@ pub enum Inst {
     Call(Slot, String, Vec<Slot>),
     PrintText(String),
     PrintValue(Slot),
+    Read(Slot, Slot),
+    Write(Slot, Slot),
     Return(Slot),
     JumpIfFalse(Slot, Label),
     Jump(Label),
@@ -89,6 +94,15 @@ impl std::fmt::Display for Function {
                 )?,
                 Load(dst, src) => writeln!(f, "  %{dst}: {} = load %{src}", self.slots[*dst])?,
                 Store(ptr, src) => writeln!(f, "  store %{src} -> %{ptr}")?,
+                Slice(dst, base, start, end) => writeln!(
+                    f,
+                    "  %{dst}: {} = slice_checked %{base}, %{start}..%{end}",
+                    self.slots[*dst]
+                )?,
+                Len(dst, base) => writeln!(f, "  %{dst}: i32 = len %{base}")?,
+                Repeat(dst, value) => {
+                    writeln!(f, "  %{dst}: {} = repeat %{value}", self.slots[*dst])?
+                }
                 InitArray(dst, values) => {
                     write!(f, "  %{dst}: {} = [", self.slots[*dst])?;
                     for (i, value) in values.iter().enumerate() {
@@ -117,6 +131,8 @@ impl std::fmt::Display for Function {
                 }
                 PrintText(text) => writeln!(f, "  println {text:?}")?,
                 PrintValue(slot) => writeln!(f, "  println %{slot}")?,
+                Read(dst, buf) => writeln!(f, "  %{dst}: i32 = io.read %{buf}")?,
+                Write(dst, buf) => writeln!(f, "  %{dst}: i32 = io.write %{buf}")?,
                 Return(slot) => writeln!(f, "  return %{slot}")?,
                 JumpIfFalse(slot, label) => writeln!(f, "  if_false %{slot} jump L{label}")?,
                 Jump(label) => writeln!(f, "  jump L{label}")?,

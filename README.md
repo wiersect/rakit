@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.4** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.5** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,7 +46,68 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.4
+## What's new in 0.0.5
+
+Rakit programs can now read and write binary data through standard input
+and output. The [uppercase filter](examples/upper.rakit) changes only
+ASCII letters. The [word counter](examples/wc.rakit) counts line feeds,
+words separated by ASCII whitespace, and bytes. Both reuse a 4 KiB buffer
+and accept input larger than the buffer.
+
+```sh
+./bin/rakitc examples/upper.rakit -o upper
+./bin/rakitc examples/wc.rakit -o wc
+printf 'Hello, Rakit!\nTwo words\n' | ./upper
+```
+
+```text
+HELLO, RAKIT!
+TWO WORDS
+```
+
+Pipe the same input through both programs.
+
+```sh
+printf 'Hello, Rakit!\nTwo words\n' | ./upper | ./wc
+```
+
+```text
+2
+4
+24
+```
+
+### Borrow a byte range
+
+This complete program copies standard input to standard output, including
+null bytes and data that is not valid UTF-8.
+
+```rakit
+fn main() -> i32 {
+    var buffer: [u8; 4096] = [0; 4096]
+    while true {
+        let n = io.read(&mut buffer[..])
+        if n == 0 { break }
+        io.write(&buffer[..n])
+    }
+    return 0
+}
+```
+
+- `[0; 4096]` fills a fixed array with zeroes. A repeat initializer
+  evaluates its first expression once.
+- `&mut buffer[..]` lends the whole array to `io.read` as a writable slice.
+  The call returns the number of bytes received. A short read can occur
+  before the end of input.
+- `&buffer[..n]` lends the first `n` bytes to `io.write` as a shared slice.
+  The call writes the entire range without appending a newline.
+
+A slice carries an address and a length. Creating one leaves the data in
+place. The compiler checks literal bounds against known lengths. An invalid
+range at runtime exits with status 103. See [slices and ranges](docs/language-v0.1.md#slices-and-ranges)
+and [byte input and output](docs/language-v0.1.md#byte-input-and-output).
+
+## Organize a multi-file program
 
 Programs can span several source files. The [telemetry example](examples/telemetry/main.rakit)
 reads a channel and converts its 10-bit sample to millivolts. Its entry file
@@ -92,15 +153,16 @@ fails compilation. In a function, a failed cast exits with status 106.
 ### Embedded standard library
 
 The compiler includes the standard modules. You can copy `bin/rakitc` to a
-different directory and use the same imports. Three modules are written
+different directory and use the same imports. Four modules are written
 in Rakit, and the compiler implements `std.io` directly.
 
 | Import | Available operations |
 | --- | --- |
 | [`std.math`](std/math.rakit) | `min`, `max` and `clamp` for `i32`, `magnitude` from `i32` to `u32`, and `gcd` for `u64` |
 | [`std.bits`](std/bits.rakit) | `WIDTH`, `count_ones`, `is_power_of_two`, `rotate_left` and `rotate_right` for 64-bit unsigned integers |
-| [`std.ascii`](std/ascii.rakit) | `LF`, `SPACE`, `is_alpha`, `is_digit`, `to_lower` and `to_upper` for bytes |
-| `std.io` | `println` for text literals and scalar values. The name `io.println` also works without an import. |
+| [`std.ascii`](std/ascii.rakit) | `LF`, `SPACE`, `is_alpha`, `is_digit`, `is_space`, `to_lower` and `to_upper` for bytes |
+| [`std.bytes`](std/bytes.rakit) | `find`, `count`, `equal` and `fill` on byte slices |
+| `std.io` | `read` and `write` for byte slices, `println` for text literals and scalar values. The `io` name works without an import. |
 
 The [letter counter](examples/stdlib.rakit) uses a bit mask to count the
 distinct letters in six ASCII bytes, ignoring case. It prints **5**.
@@ -256,6 +318,8 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [wc.rakit](examples/wc.rakit) | Count lines, words and bytes across read boundaries | 0 |
+| [upper.rakit](examples/upper.rakit) | Convert ASCII to uppercase in place and stream the result | 0 |
 | [telemetry/main.rakit](examples/telemetry/main.rakit) | Convert a sensor reading using a local module and checked casts | 0 |
 | [stdlib.rakit](examples/stdlib.rakit) | Count letters using `std.ascii` and `std.bits` | 0 |
 | [layout.rakit](examples/layout.rakit) | Compare struct layouts and update packed fields | 0 |
@@ -317,9 +381,10 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.4 supports multi-file programs with integer and boolean values,
+Version 0.0.5 supports multi-file programs with integer and boolean values,
 compile-time constants, mutable locals, fixed arrays, structs, scoped
-references, functions, recursion, branches, loops and standard output.
+references, borrowed slices, functions, recursion, branches, loops and
+standard input and output.
 Generated programs use Linux system calls and require no C runtime or
 garbage collector.
 
@@ -327,6 +392,6 @@ References are typed, non-null pointers to live stack storage. The compiler
 uses lexical borrow scopes and treats each array or struct as one borrowable
 region. It rejects reference returns and moves of outer aggregates inside
 loops. Struct fields must be scalars. Pass structs by reference to functions.
-Raw pointers, heap allocation, general string values, file input, inline
-assembly and self-hosting remain future work. See the
+Raw pointers, heap allocation, general string values, opening files by path,
+inline assembly and self-hosting remain future work. See the
 [language draft](docs/language-v0.1.md) for implementation limits.

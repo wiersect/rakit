@@ -1,4 +1,4 @@
-# Inside rakitc 0.0.4
+# Inside rakitc 0.0.5
 
 The Rust bootstrap compiler builds a Rakit entry file and its imports into
 one Linux x86-64 program. The [library](../src/lib.rs) has two entry points.
@@ -23,6 +23,7 @@ uses `compile_file` and invokes external tools only for native builds.
 | Constant evaluation | [constants.rs](../src/constants.rs) | Resolve dependencies and evaluate typed scalar constants |
 | Semantic analysis | [check.rs](../src/check.rs) | Resolve signatures and bindings, check types and control flow, and lower expressions |
 | Storage and borrowing | [check/storage.rs](../src/check/storage.rs) | Check moves, borrows and writes, and lower array, struct and reference operations |
+| Arrays and slices | [check/sequences.rs](../src/check/sequences.rs), [backend/sequences.rs](../src/backend/sequences.rs) | Check element types and ranges, fill repeated arrays and calculate addresses |
 | Typed IR | [ir.rs](../src/ir.rs) | Represent values and addresses as numbered slots and control flow as branches and labels |
 | Code generation | [backend.rs](../src/backend.rs), [arithmetic.rs](../src/backend/arithmetic.rs) | Lay out stack frames and emit NASM instructions, calls and runtime checks |
 | Output | [main.rs](../src/main.rs) | Write text or invoke NASM and GNU ld, then install the result |
@@ -41,10 +42,11 @@ Every source gets its own range of byte offsets. The file API maps
 diagnostic spans back to the corresponding source before rendering them.
 
 The compiler embeds the Rakit sources for [std.math](../std/math.rakit),
-[std.ascii](../std/ascii.rakit) and [std.bits](../std/bits.rakit). Editing
-these files requires rebuilding the compiler. The `std.io` import exposes
-the built-in print operation. Existing `io.println` calls also work
-without an import.
+[std.ascii](../std/ascii.rakit), [std.bits](../std/bits.rakit) and
+[std.bytes](../std/bytes.rakit). Editing these files requires rebuilding
+the compiler. The compiler recognizes
+`io.read`, `io.write` and `io.println` directly. Importing `std.io` allows
+an alias such as `import std.io as stream`.
 
 The loader processes dependencies before their importers. Each module
 exports its `pub` functions, structs and constants. An alias is local to the
@@ -276,7 +278,8 @@ fn main() -> i32 {
 ```
 
 The caller uses `address` to take the address of the array's first element.
-The length is part of the type, so `.len` lowers to an `i32` constant.
+For this fixed array reference, the length is part of the type, so `.len`
+lowers to an `i32` constant.
 The callee's IR separates address calculation from the scalar read.
 
 ```text
@@ -287,9 +290,10 @@ fn get(%0: i32, %1: &[i32; 2]) -> i32 {
 }
 ```
 
-Indices must be `i32` or `u32`. The checker rejects out-of-range literal
-indices. The backend checks each emitted `index_checked` before forming
-the address. The unsigned `jae` branch catches both negative `i32` indices
+Indices must be `i32` or `u32`. The checker rejects negative literal
+indices and literals beyond a known bound. The backend checks each
+emitted `index_checked` before forming the address. The unsigned `jae`
+branch catches both negative `i32` indices
 and values at or above the length.
 
 ```asm
@@ -304,7 +308,66 @@ The multiplier in `lea` is the element width in bytes. An array of `u8`
 uses 1 and an array of `i64` uses 8. The same bounds check protects
 writes through `store` and borrows of elements.
 
-## Standard output
+## Repeated arrays and borrowed slices
+
+For `var buf: [u8; 4096] = [0; 4096]`, the checker evaluates the
+initializer once and emits one `repeat` instruction. The backend loads
+the value into the accumulator, points `rdi` at the first element and
+sets `ecx` to the element count. It clears the direction flag and fills
+the buffer with `rep stosb`. Wider elements use `stosw`, `stosd` or
+`stosq`. Each element occupies distinct storage. The count must be a
+literal from 1 through 65,536.
+
+A slice borrows a contiguous range of an array, fixed array reference
+or another slice. For `&buf[start..end]`, the checker evaluates the two
+endpoints from left to right before starting the borrow. The default
+start is zero and the default end is the current length. Endpoints use
+`i32` or `u32`. The checker diagnoses reversed literal ranges and literal
+endpoints outside known bounds.
+
+The `slice_checked` instruction compares unsigned values to enforce
+`start <= end <= length` before calculating an address. This permits
+empty slices at any valid endpoint and rejects negative signed endpoints. A
+slice stores the address of element `start` and the count `end - start`.
+The `len` instruction reads that count. Further indexing or slicing
+uses the current slice's address and count, so index zero always refers
+to its first element. Accessing any element of an empty slice traps.
+
+An exclusive slice borrows the whole source binding, even when it
+covers only part of the data. Borrowing a mutable subslice also suspends
+access through the parent slice for the duration of that borrow.
+
+## Standard input and output
+
+The following loop copies raw bytes until end of input. It handles short
+reads by writing only the prefix filled by each read.
+
+```rakit
+fn main() -> i32 {
+    var buf: [u8; 4096] = [0; 4096]
+    while true {
+        let n = io.read(&mut buf[..])
+        if n == 0 { break }
+        io.write(&buf[..n])
+    }
+    return 0
+}
+```
+
+The compiler lowers the two calls to `io.read` and `io.write` in the IR.
+Both helpers receive the buffer address in `rsi` and its byte count in
+`rdx`. They return an `i32` count in `eax`. An empty slice returns zero
+without a system call. Both helpers retry interrupted calls.
+
+- [Read](../src/backend/read.asm) takes `&mut [u8]` and reads from file
+  descriptor 0. It returns after one successful read, including a short
+  read. For a nonempty request, zero means end of input.
+- [Write](../src/backend/write.asm) takes `&[u8]` and writes to file
+  descriptor 1. After a partial write, it advances the pointer and
+  retries with the remaining bytes. It returns the original length
+  without adding a newline or interpreting the bytes as text.
+
+### Formatted output
 
 The parser recognizes `io.println` as a statement. The checker lowers
 a text literal to `PrintText` and a scalar expression to `PrintValue`. The
@@ -322,8 +385,7 @@ stack buffer. This handles both `-9223372036854775808` and
 `18446744073709551615`. Booleans use a separate helper that selects
 `true` or `false`.
 
-The [write helper](../src/backend/write.asm) uses the Linux write system
-call, retries an interrupted write and handles partial writes.
+Formatted output appends a newline and uses the same write helper.
 
 ## Runtime exit codes
 
@@ -331,10 +393,11 @@ call, retries an interrupted write and handles partial writes.
 | ---: | --- |
 | 101 | Checked arithmetic overflow, including `MIN / -1` and `MIN % -1` for signed integers |
 | 102 | Division or remainder by zero |
-| 103 | Array index outside the valid range |
+| 103 | Array or slice index out of bounds, or invalid slice range |
 | 104 | Output failed or the write made no progress |
 | 105 | Shift count below zero or at least the operand width in bits |
 | 106 | Integer cast would change the mathematical value |
+| 107 | Standard input read failed |
 
 A normal return from `main` can produce the same status. The operating
 system can also terminate the program with a signal, for example when the
@@ -346,9 +409,11 @@ At process entry, `_start` calls `rakit_fn_main`. It passes the returned
 value to the Linux exit system call. The generated program uses no dynamic
 loader or external libraries.
 
-Calls accept up to six arguments. Each argument uses one register selected
-by position and type. In `get(1, &values)`, the index travels in `edi`
-and the array address in `rsi`. The `i32` result travels in `eax`.
+The checker enforces a six-register argument limit. Each scalar or
+fixed-size reference uses one register. Each slice uses two consecutive
+registers for its address and `i32` length. In `get(1, &values)`, the index
+travels in `edi` and the array address in `rsi`. The `i32` result travels
+in `eax`.
 
 | Type | 1 | 2 | 3 | 4 | 5 | 6 | Return |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -356,15 +421,22 @@ and the array address in `rsi`. The `i32` result travels in `eax`.
 | `i16`, `u16` | `di` | `si` | `dx` | `cx` | `r8w` | `r9w` | `ax` |
 | `i32`, `u32`, `bool` | `edi` | `esi` | `edx` | `ecx` | `r8d` | `r9d` | `eax` |
 | `i64`, `u64` | `rdi` | `rsi` | `rdx` | `rcx` | `r8` | `r9` | `rax` |
-| Reference | `rdi` | `rsi` | `rdx` | `rcx` | `r8` | `r9` | Forbidden |
+| Reference or slice address | `rdi` | `rsi` | `rdx` | `rcx` | `r8` | `r9` | Forbidden |
+
+For `fn copy(n: u8, src: &[u8], pos: &i32, dst: &mut [u8]) -> i32`, four
+source parameters occupy all six registers. The backend uses `dil` for
+`n`, `rsi` and `edx` for `src`, `rcx` for `pos`, and `r8` and `r9d` for
+`dst`. The same expansion runs at the call site and the function entry.
 
 The caller evaluates arguments left to right before loading the registers.
 The callee saves them in its first slots. Each scalar slot is aligned
 to its width. An inline array uses the element alignment and stride.
-An inline struct uses its computed size and alignment. References
-occupy eight bytes and start at eight-byte boundaries. Slot offsets grow
-downward from `rbp`. Fields and elements run toward higher addresses
-from the start of their slot.
+An inline struct uses its computed size and alignment. A fixed-size
+reference occupies eight bytes. A slice occupies 16 bytes, with an
+eight-byte pointer at offset 0, a four-byte element count at offset 8
+and four bytes of padding. Both representations use eight-byte alignment.
+Slot offsets grow downward from `rbp`. Fields and elements run toward
+higher addresses from the start of their slot.
 
 Each function saves `rbp` and rounds its slot area up to 16 bytes for
 call alignment. The checker uses the backend's `frame_size` calculation
@@ -422,15 +494,18 @@ reducing the outcome to a small exit code.
 | [Semantic checks](../tests/check.rs) | Entry points, visibility, branch coverage, type inference and rejected programs |
 | [Constant tests](../tests/constants.rs) | Dependency order, cycles, width limits and compile-time failures |
 | [Cast tests](../tests/casts.rs) | All 64 integer type pairs, boundary values, traps and single evaluation |
+| [Module tests](../tests/modules.rs) | Import resolution, aliases, visibility, cycles and diagnostic locations |
+| [Slice tests](../tests/slices.rs) | Repeated arrays, range checks, nested borrows and register limits |
+| [Stream tests](../tests/streams.rs) | Binary data, partial reads, EOF, empty buffers and descriptor failures |
 | [Command-line tests](../tests/cli.rs) | Text output without external tools, source preservation, errors and temporary files |
 | [Native tests](../tests/native.rs) | ELF execution, integer widths, shifts, struct layout, recursion, loops, mixed arguments, borrowing, traps and exact output |
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.4 adds
-   modules, scalar constants and checked integer casts. The standard math,
-   ASCII and bit helpers are written in Rakit. Keep accepted and rejected
-   programs as a common test suite for future compilers.
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.5 adds
+   borrowed slices, repeated arrays and byte streams. The standard math,
+   ASCII, bit and byte helpers are written in Rakit. Keep accepted and
+   rejected programs as a common test suite for future compilers.
 2. **Stage 1, planned.** Extend Rakit with facilities for representing
    syntax trees, reading source files and writing output. Write a second
    compiler in Rakit. Build it with Stage 0 and run the same tests with

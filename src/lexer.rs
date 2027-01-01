@@ -103,7 +103,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 }
                 Kind::Integer
             }
-            b'<' | b'>' if bytes.get(i) == Some(&byte) => {
+            b'<' | b'>' | b'.' if bytes.get(i) == Some(&byte) => {
                 i += 1;
                 Kind::Symbol
             }
@@ -140,4 +140,23 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
         span: Span::new(i, i),
     });
     Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_and_member_dots_are_distinct_tokens() {
+        let source = "data[0x1..data.len] // ..\n[..]";
+        let tokens = lex(source).unwrap();
+        let spellings: Vec<_> = tokens.iter().map(|token| token.text).collect();
+        assert_eq!(
+            spellings,
+            ["data", "[", "0x1", "..", "data", ".", "len", "]", "[", "..", "]", ""]
+        );
+        for token in tokens {
+            assert_eq!(&source[token.span.start..token.span.end], token.text);
+        }
+    }
 }

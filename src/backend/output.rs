@@ -1,4 +1,5 @@
-//! Emit only the output helpers used by the source program.
+//! Emit only the I/O helpers used by the source program.
+use super::sequences::length_offset;
 use crate::ast::Type;
 use std::fmt::Write;
 
@@ -7,9 +8,21 @@ pub(super) struct Output {
     literals: String,
     numbers: bool,
     booleans: bool,
+    reads: bool,
+    writes: bool,
 }
 
 impl Output {
+    pub fn read(&mut self, out: &mut String, slice: usize, dst: usize) {
+        self.reads = true;
+        byte_io(out, "rakit_read", slice, dst);
+    }
+
+    pub fn write(&mut self, out: &mut String, slice: usize, dst: usize) {
+        self.writes = true;
+        byte_io(out, "rakit_write", slice, dst);
+    }
+
     pub fn text(&mut self, out: &mut String, text: &str) {
         let id = self.literals.len();
         writeln!(out, "    lea rsi, [rel rakit_text_{id}]").unwrap();
@@ -47,10 +60,12 @@ impl Output {
     }
 
     pub fn finish(self, out: &mut String) {
-        if self.literals.is_empty() && !self.numbers && !self.booleans {
-            return;
+        if self.reads {
+            out.push_str(include_str!("read.asm"));
         }
-        out.push_str(include_str!("write.asm"));
+        if self.writes || !self.literals.is_empty() || self.numbers || self.booleans {
+            out.push_str(include_str!("write.asm"));
+        }
         if self.numbers {
             out.push_str(include_str!("integer.asm"));
         }
@@ -78,4 +93,10 @@ rakit_print_bool:
             out.push_str(&self.literals);
         }
     }
+}
+
+fn byte_io(out: &mut String, helper: &str, slice: usize, dst: usize) {
+    writeln!(out, "    mov rsi, [rbp - {slice}]").unwrap();
+    writeln!(out, "    mov edx, [rbp - {}]", length_offset(slice)).unwrap();
+    writeln!(out, "    call {helper}\n    mov [rbp - {dst}], eax").unwrap();
 }
