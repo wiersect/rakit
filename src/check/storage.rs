@@ -1,6 +1,7 @@
 //! Rules for owned stack slots, array moves and lexically scoped references.
 use super::{Binding, Checker, Loan, Result};
 use crate::ast::{Expr, ExprKind, Name, Type};
+use crate::builtins::BYTES;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Inst, Slot};
 use std::collections::HashSet;
@@ -60,7 +61,7 @@ impl<'a> Checker<'a> {
         mutable: bool,
     ) -> Result<()> {
         let slot = match &value.kind {
-            ExprKind::Borrow(..) => {
+            _ if matches!(value.kind, ExprKind::Borrow(..)) || self.is_byte_source(value) => {
                 if mutable {
                     return Err(Diagnostic::new(
                         name.span,
@@ -233,9 +234,32 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    // Literal bytes and the initial process arguments outlive all local
+    // borrows. Only their read-only slice descriptors occupy local slots.
+    pub(super) fn is_byte_source(&self, expr: &Expr) -> bool {
+        matches!(expr.kind, ExprKind::Text(_) | ExprKind::Call(..))
+            && self.hint(expr) == Some(BYTES)
+    }
+
     /// A loan is attached to the owner, including for an individual element.
     /// An existing pointer can also be lent to a call for its duration.
     pub(super) fn reference(&mut self, expr: &Expr, argument: bool) -> Result<Slot> {
+        if let ExprKind::Text(text) = &expr.kind {
+            if text.len() > i32::MAX as usize {
+                return Err(Diagnostic::new(
+                    expr.span,
+                    "text length exceeds the slice limit",
+                ));
+            }
+            let dst = self.slot(BYTES);
+            self.ir.body.push(Inst::Bytes(dst, text.clone()));
+            return Ok(dst);
+        }
+        if let ExprKind::Call(name, args) = &expr.kind {
+            if self.is_byte_source(expr) {
+                return self.call(name, args, expr.span);
+            }
+        }
         let ExprKind::Borrow(exclusive, target) = &expr.kind else {
             if argument && matches!(expr.kind, ExprKind::Var(_)) {
                 let (_, binding) = self.place(expr)?;

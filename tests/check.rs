@@ -278,13 +278,14 @@ fn ir_records_checked_access_and_full_pointer_types() {
 }
 
 #[test]
-fn output_is_a_statement_accepting_one_literal_or_scalar() {
+fn output_is_a_statement_accepting_one_scalar_or_byte_slice() {
     reject_body("io.println()", "expression");
     reject_body("io.println(1, 2)", "expected");
     reject_body("let x = [1, 2] io.println(x)", "expected a scalar");
     reject_body("io.println(\"unterminated)", "unterminated text literal");
     reject_body(r#"io.println("\q")"#, "invalid escape");
-    reject_body(r#"let s = "no string type yet""#, "expected an expression");
+    compile(r#"fn main() -> i32 { let s: &[u8] = "text" io.println(s) return 0 }"#).unwrap();
+    reject_body(r#"let n: i32 = "text""#, "expected i32, found &[u8]");
     assert!(!compile("fn main() -> i32 { return 0 }")
         .unwrap()
         .assembly()

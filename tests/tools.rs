@@ -1,0 +1,96 @@
+mod common;
+#[path = "common/native.rs"]
+pub mod native;
+
+use common::TempDir;
+use std::fs::{self, File};
+use std::process::{Command, Output};
+
+fn build(name: &str) -> TempDir {
+    let dir = TempDir::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_rakitc"))
+        .arg(format!("examples/{name}.rakit"))
+        .arg("-o")
+        .arg(dir.0.join("tool"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    dir
+}
+
+fn run(dir: &TempDir, args: &[&str], input: &[u8]) -> Output {
+    let path = dir.0.join("stdin");
+    fs::write(&path, input).unwrap();
+    Command::new(dir.0.join("tool"))
+        .current_dir(&dir.0)
+        .args(args)
+        .stdin(File::open(path).unwrap())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cat_preserves_input_order_and_continues_after_a_missing_file() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("cat");
+    let first = vec![0xFF; 8193];
+    fs::write(dir.0.join("first file"), &first).unwrap();
+    fs::write(dir.0.join("last"), b"tail").unwrap();
+    let output = run(&dir, &["first file", "missing", "-", "last"], b"\0\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, [first.as_slice(), b"\0\ntail"].concat());
+    assert_eq!(output.stderr, b"missing could not be opened\n");
+    let output = run(&dir, &[], b"pipe only");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"pipe only");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn head_handles_binary_data_chunk_boundaries_and_invalid_counts() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("head");
+    let mut data = vec![0; 4095];
+    data.extend_from_slice(b"\n\xff\ntrailing");
+    for (arg, n) in [
+        ("0", 0),
+        ("1", 4096),
+        ("002", 4098),
+        ("4294967295", data.len()),
+    ] {
+        let output = run(&dir, &[arg], &data);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, data[..n]);
+        assert!(output.stderr.is_empty());
+    }
+    let output = run(&dir, &[], &b"abc\n".repeat(12));
+    assert_eq!(output.stdout, b"abc\n".repeat(10));
+    for arg in ["", "-1", "3.5", "4294967296", "12 ", "0x2", "+4"] {
+        let output = run(&dir, &[arg], &data);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn failed_decimal_parsing_does_not_change_the_destination() {
+    native::expect_program(
+        r#"import std.ascii
+        fn main() -> i32 {
+            var n: u32 = 7
+            if ascii.parse_u32("123x", &mut n) { return 1 }
+            if ascii.parse_u32("9999999999999999999999", &mut n) { return 2 }
+            io.println(n)
+            if !ascii.parse_u32("000042", &mut n) { return 3 }
+            io.println(n)
+            return 0
+        }"#,
+        0,
+        "7\n42\n",
+    );
+}

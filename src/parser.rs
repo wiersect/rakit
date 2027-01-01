@@ -392,7 +392,8 @@ impl<'s> Parser<'s, '_> {
             self.pos += 3;
             self.expect("(")?;
             let argument = self.current();
-            let statement = if argument.kind == Kind::Text {
+            let statement = if argument.kind == Kind::Text && self.tokens[self.pos + 1].text == ")"
+            {
                 self.pos += 1;
                 StmtKind::PrintText(decode_text(argument.text))
             } else {
@@ -612,6 +613,7 @@ impl<'s> Parser<'s, '_> {
                 Ok((kind, height + 1))
             }
             "true" | "false" => Ok((ExprKind::Bool(token.text == "true"), 1)),
+            _ if token.kind == Kind::Text => Ok((ExprKind::Text(decode_text(token.text)), 1)),
             _ if token.kind == Kind::Integer => {
                 let value = if let Some(hex) = token
                     .text
@@ -677,7 +679,10 @@ impl<'s> Parser<'s, '_> {
         let dotted = self.current().text == ".";
         if dotted
             && self.is_io(token.text)
-            && matches!(self.tokens[self.pos + 1].text, "read" | "write")
+            && matches!(
+                self.tokens[self.pos + 1].text,
+                "read" | "write" | "write_err"
+            )
             && self.tokens[self.pos + 2].text == "("
         {
             let name = format!("std.io.{}", self.tokens[self.pos + 1].text);
@@ -1272,6 +1277,103 @@ mod tests {
                 "{count}"
             );
         }
+    }
+
+    #[test]
+    fn quoted_bytes_are_expressions_and_direct_println_keeps_its_fast_path() {
+        let module = parse(
+            r#"
+            fn main() -> i32 {
+                let hi: &[u8] = "A\0β\n"
+                io.println("A\0β\n")
+                io.println("β".len)
+                io.println("Hi"[0])
+                io.println(("nested"))
+                io.write(&"hello"[1..3])
+                return 0
+            }
+        "#,
+        )
+        .unwrap();
+        let body = &module.functions[0].body;
+        let StmtKind::Let(_, Some(Type::Slice(Scalar::U8, false)), value) = &body[0].kind else {
+            panic!()
+        };
+        assert!(matches!(&value.kind, ExprKind::Text(s) if s == "A\0β\n"));
+        assert!(matches!(&body[1].kind, StmtKind::PrintText(s) if s == "A\0β\n"));
+        assert!(matches!(
+            &body[2].kind,
+            StmtKind::PrintValue(Expr {
+                kind: ExprKind::Len(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            &body[3].kind,
+            StmtKind::PrintValue(Expr {
+                kind: ExprKind::Index(..),
+                ..
+            })
+        ));
+        assert!(matches!(
+            &body[4].kind,
+            StmtKind::PrintValue(Expr {
+                kind: ExprKind::Text(_),
+                ..
+            })
+        ));
+        let StmtKind::Call(write) = &body[5].kind else {
+            panic!()
+        };
+        let ExprKind::Call(_, args) = &write.kind else {
+            panic!()
+        };
+        assert!(matches!(&args[0].kind, ExprKind::Borrow(false, range)
+            if matches!(range.kind, ExprKind::Range(..))));
+        assert!(matches!(returned(r#""""#).kind, ExprKind::Text(s) if s.is_empty()));
+    }
+
+    #[test]
+    fn error_output_and_module_aliases_preserve_call_names() {
+        let source = r#"
+            fn main() -> i32 {
+                stream.write_err("invalid path\n")
+                io.write_err("missing\n")
+                let file = files.open(args.arg(1))
+                return files.close(file)
+            }
+        "#;
+        let aliases = HashMap::from([
+            ("stream", "std.io"),
+            ("files", "std.fs"),
+            ("args", "std.env"),
+        ]);
+        let module = parse_tokens(
+            crate::lexer::lex(source).unwrap(),
+            0,
+            &HashMap::new(),
+            &aliases,
+        )
+        .unwrap();
+        let body = &module.functions[0].body;
+        for statement in &body[..2] {
+            let StmtKind::Call(write) = &statement.kind else {
+                panic!()
+            };
+            assert!(matches!(&write.kind, ExprKind::Call(name, args)
+                if name == "std.io.write_err" && matches!(args[0].kind, ExprKind::Text(_))));
+        }
+        let StmtKind::Let(_, _, open) = &body[2].kind else {
+            panic!()
+        };
+        let ExprKind::Call(name, args) = &open.kind else {
+            panic!()
+        };
+        assert_eq!(name, "files.open");
+        assert!(matches!(&args[0].kind, ExprKind::Call(name, _) if name == "args.arg"));
+        assert!(
+            matches!(returned("io.write_err").kind, ExprKind::Field(_, field) if field.text == "write_err")
+        );
     }
 
     #[test]

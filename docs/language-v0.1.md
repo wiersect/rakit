@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.5** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.6** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -27,7 +27,7 @@ forbid separators and type suffixes. The sign is a separate operator.
 
 Quoted characters are literal tokens. Braces indicate repetition and
 square brackets indicate optional syntax. The lexical rules above define
-`name`, `decimal` and `hex`. See [standard output](#standard-output) for
+`name`, `decimal` and `hex`. See [text literals](#text-literals) for
 `text`. The type and storage rules below further restrict expressions.
 
 ```ebnf
@@ -51,7 +51,7 @@ statement   = simple, [ ";" ] | block | "while", expression, block
 simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
             | target, "=", expression | call
             | "return", expression | "break" | "continue"
-            | output, ".", "println", "(", ( text | expression ), ")" ;
+            | output, ".", "println", "(", expression, ")" ;
 output      = "io" | name ;
 target      = name | "*", name | name, "[", expression, "]" | name, ".", name ;
 call        = qualified, "(", [ arguments ], ")" ;
@@ -67,7 +67,7 @@ cast        = unary, { "as", integer } ;
 unary       = ( "-" | "!" | "~" | "*" | "&", [ "mut" ] ), unary | postfix ;
 postfix     = primary, { "[", ( expression | range ), "]" | ".", name } ;
 range       = [ expression ], "..", [ expression ] ;
-primary     = decimal | hex | "true" | "false" | qualified | call | layout
+primary     = decimal | hex | text | "true" | "false" | qualified | call | layout
             | "[", arguments, "]" | "[", expression, ";", decimal, "]"
             | "(", expression, ")"
             | qualified, "{", init, { ",", init }, [ "," ], "}"
@@ -109,8 +109,10 @@ cannot be re-exported.
 The compiler embeds [`std.math`](../std/math.rakit),
 [`std.ascii`](../std/ascii.rakit), [`std.bits`](../std/bits.rakit) and
 [`std.bytes`](../std/bytes.rakit). The built-in `std.io` module provides
-`io.println`, `io.read` and `io.write` without an import. An explicit
-import can give it another name.
+`io.println`, `io.read`, `io.write` and `io.write_err` without an import.
+An explicit import can give it another name. Use `import std.env` for
+[process arguments](#process-arguments) and `import std.fs` for
+[file input](#file-input).
 
 ```rakit
 import std.bits
@@ -133,7 +135,7 @@ The call to `bits.count_ones` runs inside `main`.
 A top-level `const` requires an explicit scalar type and an initializer.
 Its value can be read but has no storage to assign to or borrow.
 The compiler evaluates every constant, including unused declarations.
-An initializer can use literals, other constants (including forward
+An initializer can use scalar literals, other constants (including forward
 references), arithmetic, bitwise operations, comparisons, boolean
 inversion, wrapping intrinsics, layout queries and integer casts.
 Function calls are invalid. A dependency chain may contain at most 128
@@ -149,7 +151,7 @@ The entry module defines exactly one `fn main() -> i32`. Functions and
 struct types are visible throughout the file. The compiler checks every
 function, including unused ones. Recursion and forward calls are allowed.
 
-A function accepts scalars and references and returns one scalar.
+A user-defined function accepts scalars and references and returns one scalar.
 Arguments evaluate left to right and must match the parameter types
 exactly. Scalars copy their current values. References lend storage to
 the callee. A standalone call discards its result.
@@ -248,7 +250,8 @@ A slice borrows contiguous scalar elements without copying them. A shared
 slice has type `&[T]` and an exclusive slice has type `&mut [T]`. Both
 carry an address and a runtime `i32` element count. Bare `[T]` is invalid.
 
-Borrow a range of a named array, array reference or slice. Use `&a[lo..hi]`
+Borrow a range of a named array, array reference or slice. Text literals
+and `env.arg(i)` also allow direct range borrows. Use `&a[lo..hi]`
 for read access and `&mut a[lo..hi]` for write access. The range includes
 `lo` and excludes `hi`. Omitted bounds default to zero and `a.len`.
 Consequently, `&a[..hi]` borrows a prefix, `&a[lo..]` a suffix and
@@ -354,17 +357,57 @@ This program prints `9`. Reading `input` after the move or accessing
   stored in arrays or structs. The language has no null literal, pointer
   arithmetic or integer-to-pointer conversion.
 
-### Standard output
+### Text literals
 
-`io.println` (or `println` under a `std.io` alias) takes one scalar
-expression or double-quoted UTF-8 text literal and writes its value
-followed by a line feed. Integers print in
-decimal and booleans as `true` or `false`. Text literals are available
-only as direct arguments to this built-in statement.
+A double-quoted literal is an immutable slice of UTF-8 bytes with type
+`&[u8]`. Bind it with `let` or pass it directly to a shared byte-slice
+parameter. Lengths, indices and range bounds count bytes. For example,
+`"é".len` is 2 and `"é"[0]` is `0xc3`. A byte range may split a UTF-8
+character. The slice contains exactly the decoded bytes.
 
 Supported escapes are `\"`, `\\`, `\n`, `\t`, `\r` and `\0` for a quote,
 backslash, line feed, tab, carriage return and null byte. Unescaped
 physical line breaks and unknown escapes are invalid.
+
+The standard library provides
+[`ascii.parse_u32(text, &mut result)`](../std/ascii.rakit). It accepts a
+nonempty sequence of ASCII decimal digits, including leading zeroes, and
+stores a `u32` on success. An invalid byte or a value larger than
+4,294,967,295 returns `false` and leaves `result` unchanged.
+
+### Process arguments
+
+After `import std.env`, `env.arg_count()` returns an `i32` count that
+includes the program name at index 0. `env.arg(i)` takes an `i32` index
+and returns an immutable `&[u8]` without the terminating null byte.
+An index below zero or at least the argument count exits with status 103.
+Arguments may contain non-UTF-8 bytes.
+
+Like a text literal, `env.arg(i)` supports `.len`, indexing and a shared
+range borrow directly. A named slice uses `let`. The usual reference
+rules prohibit copying it into another binding or returning it from
+a user-defined function.
+
+### Standard output
+
+`io.println` takes one scalar or shared byte slice and appends a line
+feed. Integers print in decimal and booleans as `true` or `false`. A
+slice is written byte for byte, including embedded nulls.
+
+```rakit
+import std.env
+
+fn main() -> i32 {
+    let label = "first argument"
+    io.println(label)
+    if env.arg_count() > 1 {
+        io.println(env.arg(1))
+    } else {
+        io.println(&"missing"[..])
+    }
+    return 0
+}
+```
 
 ### Byte input and output
 
@@ -373,10 +416,12 @@ standard input. It returns the number read as an `i32`. A short read
 leaves the remaining bytes untouched. For a nonempty destination, zero
 indicates end of input.
 
-`io.write(src)` takes one `&[u8]` and writes all bytes to standard output,
-including zero bytes, without adding a line feed. It returns `src.len`
-as an `i32`. Both operations retry interrupted system calls. An empty
-slice returns zero without issuing a system call.
+`io.write(src)` takes one `&[u8]` and writes all bytes to standard output.
+`io.write_err(src)` does the same for standard error. Each returns
+`src.len` as an `i32` and preserves zero bytes without adding a line feed.
+For example, `io.write_err("missing path\n")` includes its own newline.
+All three operations retry interrupted system calls. An empty slice
+returns zero without issuing a system call.
 
 ```rakit
 fn main() -> i32 {
@@ -393,6 +438,23 @@ fn main() -> i32 {
 This program copies standard input byte for byte. The exclusive borrow
 ends when `io.read` returns. The next call borrows only the bytes read.
 
+### File input
+
+After `import std.fs`, these operations return an `i32`. A negative result
+is a Linux error number with its sign reversed. Check it before using
+the result as a descriptor or byte count.
+
+| Call | Behavior |
+| --- | --- |
+| `fs.open(path)` | Copies a shared `&[u8]` path and opens it for reading. Returns a nonnegative descriptor. An embedded null byte fails with −22 and a path longer than 4,095 bytes fails with −36. |
+| `fs.read(fd, dst)` | Reads once from an `i32` descriptor into an `&mut [u8]`, retrying interrupted reads. Returns the byte count, which may be shorter than the destination. End of file and an empty destination both return zero. |
+| `fs.close(fd)` | Closes an `i32` descriptor once. Returns zero on success and never retries. |
+
+The caller closes each successfully opened descriptor. A common pattern
+is to pass `env.arg(1)` to `fs.open` after checking the argument count,
+read into `&mut buffer[..]` and write only `&buffer[..n]` when the read
+returns a positive count `n`.
+
 ### Operators and failure behavior
 
 Precedence decreases down the table. Postfix and binary operators group
@@ -402,7 +464,7 @@ the same type, including shift counts.
 
 | Operators | Operand types | Result |
 | --- | --- | --- |
-| `[i]`, `[lo..hi]`, `.len`, `.field` | Named array, slice, struct or corresponding reference | Element, range to borrow, `i32` length or field |
+| `[i]`, `[lo..hi]`, `.len`, `.field` | Array, slice, struct or corresponding reference | Element, range to borrow, `i32` length or field |
 | Prefix `&`, `&mut`, `*`, `-`, `!`, `~` | See prefix rules below | Reference or scalar |
 | `as T` | Integer | Destination integer type `T` |
 | `*`, `/`, `%` | Integer | Operand type |
@@ -436,8 +498,8 @@ The runtime checks the full count before shifting.
 | Arithmetic overflow, unsigned underflow or negation of the signed minimum | 101 |
 | Signed minimum divided by −1 or reduced modulo −1 | 101 |
 | Division or remainder with a zero divisor | 102 |
-| Invalid array or slice index, or invalid slice range | 103 |
-| Unrecoverable standard output write error | 104 |
+| Invalid array, slice or process argument index, or invalid slice range | 103 |
+| Unrecoverable write error on standard output or standard error | 104 |
 | Shift count negative or at least the operand width in bits | 105 |
 | Integer cast outside the destination range | 106 |
 | Unrecoverable standard input read error | 107 |
@@ -458,7 +520,7 @@ total stack use and no stable external calling convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.5.
+**Draft only.** These features remain outside compiler 0.0.6.
 
 Dynamic allocation would require an explicit allocator, a fallible result and
 destruction rules for every path out of a scope.

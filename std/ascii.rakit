@@ -30,3 +30,19 @@ pub fn is_space(byte: u8) -> bool {
     if byte == SPACE { return true }
     return between(byte, 9, 13)
 }
+
+// Parse one or more decimal digits. Leave the destination untouched on failure.
+pub fn parse_u32(text: &[u8], result: &mut u32) -> bool {
+    if text.len == 0 { return false }
+    var value: u64 = 0
+    var i = 0
+    while i < text.len {
+        let byte = text[i]
+        if !is_digit(byte) { return false }
+        value = value * 10 + ((byte - 0x30) as u64)
+        if value > 0xFFFFFFFF { return false }
+        i = i + 1
+    }
+    *result = value as u32
+    return true
+}

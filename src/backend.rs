@@ -69,13 +69,18 @@ fn arguments(
 }
 
 pub fn emit(functions: &[Function], layouts: &[Layout]) -> String {
-    let mut out = String::from(
-        r#"bits 64
-section .text
-global _start
-
-_start:
-    call rakit_fn_main
+    let mut out = String::from("bits 64\nsection .text\nglobal _start\n\n_start:\n");
+    // Linux starts the process with argc at [rsp] and argv at rsp + 8.
+    // Reserve r15 across internal calls only when the program reads them.
+    if functions
+        .iter()
+        .flat_map(|f| &f.body)
+        .any(|inst| matches!(inst, Inst::ArgCount(_) | Inst::Arg(..)))
+    {
+        out.push_str("    mov r15, rsp\n");
+    }
+    out.push_str(
+        r#"    call rakit_fn_main
     mov edi, eax
     jmp rakit_exit
 
@@ -348,9 +353,27 @@ fn emit_function(
                 writeln!(out, "    mov [rbp - {}], {result}", offset(dst)).unwrap();
             }
             Inst::PrintText(ref text) => output.text(out, text),
+            Inst::Bytes(dst, ref text) => output.bytes(out, offset(dst), text),
+            Inst::PrintBytes(slice) => output.print_bytes(out, offset(slice)),
             Inst::PrintValue(slot) => output.value(out, f.slots[slot], offset(slot)),
             Inst::Read(dst, slice) => output.read(out, offset(slice), offset(dst)),
             Inst::Write(dst, slice) => output.write(out, offset(slice), offset(dst)),
+            Inst::WriteErr(dst, slice) => output.write_err(out, offset(slice), offset(dst)),
+            Inst::ArgCount(dst) => {
+                out.push_str("    mov eax, [r15]\n");
+                writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
+            }
+            Inst::Arg(dst, index) => output.argument(out, offset(index), offset(dst)),
+            Inst::Open(dst, path) => output.open(out, offset(path), offset(dst)),
+            Inst::FileRead(dst, fd, slice) => {
+                output.file_read(out, offset(fd), offset(slice), offset(dst));
+            }
+            Inst::Close(dst, fd) => {
+                // Linux can release a descriptor even if close reports EINTR.
+                writeln!(out, "    mov edi, [rbp - {}]", offset(fd)).unwrap();
+                out.push_str("    mov eax, 3\n    syscall\n");
+                writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
+            }
             Inst::Return(src) => {
                 let result = accumulator(f.slots[src]);
                 writeln!(out, "    mov {result}, [rbp - {}]", offset(src)).unwrap();
@@ -466,6 +489,47 @@ mod tests {
             assert!(!asm.contains("\nrakit_print_integer:"));
             assert_eq!(asm.matches("rep stosb").count(), 1);
         }
+    }
+
+    #[test]
+    fn argument_access_preserves_the_initial_stack_only_when_needed() {
+        for (body, save_stack, scan) in [
+            ("return 0", false, false),
+            ("return env.arg_count()", true, false),
+            ("return env.arg(0).len", true, true),
+        ] {
+            let source = format!("import std.env fn main() -> i32 {{ {body} }}");
+            let asm = compile(&source).unwrap().assembly();
+            assert_eq!(asm.contains("mov r15, rsp"), save_stack);
+            assert_eq!(asm.contains("\nrakit_argument:"), scan);
+        }
+    }
+
+    #[test]
+    fn literal_slices_embed_exact_bytes_without_output_helpers() {
+        let asm = compile(r#"fn main() -> i32 { return "Aλ\0".len }"#)
+            .unwrap()
+            .assembly();
+        assert!(asm.contains("db 65, 206, 187, 0\n"));
+        assert!(!asm.contains("db 10\n"));
+        assert!(!asm.contains("\nrakit_write:"));
+    }
+
+    #[test]
+    fn file_reads_share_the_read_loop_without_the_stdin_exit_path() {
+        let asm = compile(
+            r#"import std.fs
+               fn main() -> i32 {
+                   var data: [u8; 4] = [0; 4]
+                   return fs.read(0, &mut data[..])
+               }"#,
+        )
+        .unwrap()
+        .assembly();
+        assert_eq!(asm.matches("\nrakit_read:").count(), 1);
+        assert!(!asm.contains("\nrakit_stdin_failed:"));
+        assert!(!asm.contains("\nrakit_open:"));
+        assert!(!asm.contains("\nrakit_write:"));
     }
 
     #[test]

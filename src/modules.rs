@@ -120,8 +120,8 @@ impl Loader {
                 "std.ascii" => include_str!("../std/ascii.rakit"),
                 "std.bits" => include_str!("../std/bits.rakit"),
                 "std.bytes" => include_str!("../std/bytes.rakit"),
-                // The compiler lowers standard I/O directly to Linux helpers.
-                "std.io" => "",
+                // Intrinsic modules export functions without Rakit source files.
+                _ if crate::builtins::exports(name).next().is_some() => "",
                 _ => {
                     return Err(Diagnostic::new(
                         import.span,

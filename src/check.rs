@@ -1,5 +1,6 @@
 //! Resolve names, check types and control flow, and lower into typed slots.
-use crate::ast::{self, Binary, Expr, ExprKind, Name, Scalar, Stmt, StmtKind, Type, Unary};
+use crate::ast::{self, Binary, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
+use crate::builtins::{self, BYTES};
 use crate::constants::Value;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Function, Inst, Label, Slot};
@@ -204,12 +205,24 @@ impl<'a> Checker<'a> {
                 }
                 StmtKind::Assign(target, value) => self.assign(target, value)?,
                 StmtKind::Call(expr) => {
-                    self.expr(expr, None)?;
+                    if let ExprKind::Call(name, args) = &expr.kind {
+                        self.call(name, args, expr.span)?;
+                    } else {
+                        self.expr(expr, None)?;
+                    }
                 }
                 StmtKind::PrintText(text) => self.ir.body.push(Inst::PrintText(text.clone())),
                 StmtKind::PrintValue(expr) => {
-                    let value = self.expr(expr, None)?;
-                    self.ir.body.push(Inst::PrintValue(value));
+                    if matches!(expr.kind, ExprKind::Borrow(..)) || self.hint(expr) == Some(BYTES) {
+                        let base = self.loans.len();
+                        let bytes = self.reference(expr, true)?;
+                        self.require(bytes, Some(BYTES), expr.span)?;
+                        self.ir.body.push(Inst::PrintBytes(bytes));
+                        self.loans.truncate(base);
+                    } else {
+                        let value = self.expr(expr, None)?;
+                        self.ir.body.push(Inst::PrintValue(value));
+                    }
                 }
                 StmtKind::Return(expr) => {
                     let result = self.expr(expr, Some(self.ir.result))?;
@@ -318,10 +331,10 @@ impl<'a> Checker<'a> {
             | ExprKind::Repeat(..)
             | ExprKind::Range(..)
             | ExprKind::Borrow(..) => None,
-            ExprKind::Call(name, _) if matches!(name.as_str(), "std.io.read" | "std.io.write") => {
-                Some(Type::I32)
-            }
-            ExprKind::Call(name, _) => self.functions.get(name.as_str()).map(|f| f.result),
+            ExprKind::Text(_) => Some(BYTES),
+            ExprKind::Call(name, _) => builtins::lookup(name)
+                .map(|f| f.result)
+                .or_else(|| self.functions.get(name.as_str()).map(|f| f.result)),
             ExprKind::Binary(op, _, _) if op.is_comparison() => Some(Type::Bool),
             ExprKind::Binary(_, left, right) => self.hint(left).or_else(|| self.hint(right)),
         }
@@ -360,6 +373,59 @@ impl<'a> Checker<'a> {
             ));
         }
         Ok(self.constant(ty, if negative { n.wrapping_neg() & mask } else { n }))
+    }
+
+    fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Result<Slot> {
+        if let Some(function) = builtins::lookup(name) {
+            let inputs = self.arguments(name, args, function.params.iter().copied(), span)?;
+            let dst = self.slot(function.result);
+            self.ir.body.push((function.lower)(dst, &inputs));
+            return Ok(dst);
+        }
+        let Some(&callee) = self.functions.get(name) else {
+            return Err(Diagnostic::new(span, format!("unknown function '{name}'")));
+        };
+        let params = callee.params.iter().map(|(_, ty)| *ty);
+        let inputs = self.arguments(name, args, params, span)?;
+        let dst = self.slot(callee.result);
+        self.ir.body.push(Inst::Call(dst, name.to_owned(), inputs));
+        Ok(dst)
+    }
+
+    fn arguments(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        params: impl ExactSizeIterator<Item = Type>,
+        span: Span,
+    ) -> Result<Vec<Slot>> {
+        if args.len() != params.len() {
+            let message = if name.starts_with("std.io.") {
+                format!("'{name}' expects one byte slice")
+            } else {
+                format!(
+                    "wrong number of arguments to '{name}': expected {}, found {}",
+                    params.len(),
+                    args.len()
+                )
+            };
+            return Err(Diagnostic::new(span, message));
+        }
+        // A borrowed argument stays live while later arguments are checked.
+        let base = self.loans.len();
+        let mut inputs = Vec::with_capacity(args.len());
+        for (arg, ty) in args.iter().zip(params) {
+            let input = if ty.is_ref() {
+                let slot = self.reference(arg, true)?;
+                self.require(slot, Some(ty), arg.span)?;
+                slot
+            } else {
+                self.expr(arg, Some(ty))?
+            };
+            inputs.push(input);
+        }
+        self.loans.truncate(base);
+        Ok(inputs)
     }
 
     fn expr(&mut self, expr: &Expr, expected: Option<Type>) -> Result<Slot> {
@@ -402,9 +468,9 @@ impl<'a> Checker<'a> {
                 self.load(ptr)
             }
             ExprKind::Len(base) => {
-                let (_, binding) = self.place(base)?;
-                self.access(binding.slot, false, base.span)?;
-                self.length(binding.slot, span)?
+                let slot = self.sequence_base(base)?.0;
+                self.access(slot, false, base.span)?;
+                self.length(slot, span)?
             }
             ExprKind::Deref(ptr) => {
                 let slot = self.deref(ptr, false)?;
@@ -428,60 +494,15 @@ impl<'a> Checker<'a> {
                     "use a borrow in a reference binding or function argument",
                 ))
             }
-            ExprKind::Call(name, args)
-                if matches!(name.as_str(), "std.io.read" | "std.io.write") =>
-            {
-                let [arg] = args.as_slice() else {
-                    return Err(Diagnostic::new(
-                        span,
-                        format!("'{name}' expects one byte slice"),
-                    ));
-                };
-                let reading = name == "std.io.read";
-                let base = self.loans.len();
-                let buf = self.reference(arg, true)?;
-                self.require(buf, Some(Type::Slice(Scalar::U8, reading)), arg.span)?;
-                self.loans.truncate(base);
-                let dst = self.slot(Type::I32);
-                self.ir.body.push(if reading {
-                    Inst::Read(dst, buf)
-                } else {
-                    Inst::Write(dst, buf)
-                });
-                dst
+            ExprKind::Text(_) => {
+                return Err(Diagnostic::new(span, "expected a scalar, found &[u8]"))
             }
             ExprKind::Call(name, args) => {
-                let Some(&callee) = self.functions.get(name.as_str()) else {
-                    return Err(Diagnostic::new(span, format!("unknown function '{name}'")));
-                };
-                if args.len() != callee.params.len() {
-                    return Err(Diagnostic::new(
-                        span,
-                        format!(
-                            "wrong number of arguments to '{name}': expected {}, found {}",
-                            callee.params.len(),
-                            args.len()
-                        ),
-                    ));
+                let result = self.call(name, args, span)?;
+                if self.ir.slots[result].is_ref() {
+                    return Err(Diagnostic::new(span, "expected a scalar, found &[u8]"));
                 }
-                let mut inputs = Vec::with_capacity(args.len());
-                // Keep each reference argument borrowed until the entire call
-                // finishes, including evaluation of subsequent arguments.
-                let base = self.loans.len();
-                for (arg, (_, ty)) in args.iter().zip(&callee.params) {
-                    let input = if ty.is_ref() {
-                        let slot = self.reference(arg, true)?;
-                        self.require(slot, Some(*ty), arg.span)?;
-                        slot
-                    } else {
-                        self.expr(arg, Some(*ty))?
-                    };
-                    inputs.push(input);
-                }
-                self.loans.truncate(base);
-                let slot = self.slot(callee.result);
-                self.ir.body.push(Inst::Call(slot, name.clone(), inputs));
-                slot
+                result
             }
             ExprKind::Unary(Unary::Neg, arg) if matches!(arg.kind, ExprKind::Int(_)) => {
                 let ExprKind::Int(n) = arg.kind else {

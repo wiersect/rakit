@@ -1,0 +1,46 @@
+import std.bytes
+import std.env
+import std.fs
+
+// Write the input unchanged, including null bytes and an incomplete last line.
+fn copy(fd: i32) -> i32 {
+    var buffer: [u8; 4096] = [0; 4096]
+    while true {
+        let n = fs.read(fd, &mut buffer[..])
+        if n <= 0 { return n }
+        io.write(&buffer[..n])
+    }
+    return 0
+}
+
+fn report(path: &[u8], message: &[u8]) -> i32 {
+    io.write_err(path)
+    io.write_err(message)
+    return 1
+}
+
+fn show(path: &[u8]) -> i32 {
+    if bytes.equal(path, "-") {
+        if copy(0) < 0 { return report(path, " failed to read standard input\n") }
+        return 0
+    }
+    let fd = fs.open(path)
+    if fd < 0 { return report(path, " could not be opened\n") }
+    let status = copy(fd)
+    let closed = fs.close(fd)
+    if status < 0 { return report(path, " could not be read\n") }
+    if closed < 0 { return report(path, " could not be closed\n") }
+    return 0
+}
+
+fn main() -> i32 {
+    let count = env.arg_count()
+    if count <= 1 { return show("-") }
+    var i = 1
+    var status = 0
+    while i < count {
+        if show(env.arg(i)) != 0 { status = 1 }
+        i = i + 1
+    }
+    return status
+}

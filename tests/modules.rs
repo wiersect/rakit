@@ -398,3 +398,42 @@ fn local_read_and_write_functions_keep_their_own_signatures() {
     compile_file(dir.0.join("app/main.rakit")).unwrap();
     run(&dir, "9\n");
 }
+
+#[test]
+fn process_intrinsics_respect_aliases_and_module_boundaries() {
+    let dir = project(&[
+        (
+            "main.rakit",
+            r#"
+            import tools as helper
+            import local as env
+            fn main() -> i32 {
+                if env.arg_count() != 42 { return 1 }
+                return helper.run("missing\0suffix")
+            }
+        "#,
+        ),
+        ("local.rakit", "pub fn arg_count() -> i32 { return 42 }"),
+        (
+            "tools.rakit",
+            r#"
+            import std.fs as files
+            import std.env as args
+            pub fn run(path: &[u8]) -> i32 {
+                io.println(files.open(path))
+                io.println(args.arg_count())
+                return 0
+            }
+        "#,
+        ),
+    ]);
+    let program = compile_file(dir.0.join("app/main.rakit")).unwrap();
+    assert!(program.ir().contains("call local.arg_count("));
+    assert!(program.ir().contains("= fs.open "));
+    run(&dir, "-22\n1\n");
+    for call in ["env.arg_count()", "fs.close(0)"] {
+        assert!(compile(&format!("fn main() -> i32 {{ return {call} }}")).is_err());
+    }
+    let error = compile("import std.fs fn main() -> i32 { return fs.write(1) }").unwrap_err();
+    assert!(error.message.contains("no public function 'write'"));
+}

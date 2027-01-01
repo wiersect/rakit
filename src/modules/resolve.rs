@@ -23,6 +23,9 @@ pub(super) fn qualify(
             .collect(),
     };
     let mut exports = Exports::default();
+    exports
+        .functions
+        .extend(crate::builtins::exports(path).map(str::to_owned));
     for (i, def) in module.structs.iter_mut().enumerate() {
         if def.public {
             exports.types.insert(def.name.text.clone(), offset + i);
@@ -154,7 +157,7 @@ impl Scope<'_> {
             Call(name, args) => {
                 // The parser canonicalizes both the intrinsic io name and
                 // explicit aliases of std.io before name resolution.
-                if !matches!(name.as_str(), "std.io.read" | "std.io.write") {
+                if !name.starts_with("std.io.") {
                     self.reference(name, true, expr.span)?;
                 }
                 for arg in args {
@@ -188,7 +191,7 @@ impl Scope<'_> {
             | Deref(value)
             | Unary(_, value)
             | Cast(value, _) => self.expression(value)?,
-            SizeOf(_) | AlignOf(_) | OffsetOf(..) | Int(_) | Bool(_) => {}
+            SizeOf(_) | AlignOf(_) | OffsetOf(..) | Text(_) | Int(_) | Bool(_) => {}
         }
         Ok(())
     }

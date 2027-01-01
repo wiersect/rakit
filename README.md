@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.5** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.6** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,9 +46,75 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.5
+## What's new in 0.0.6
 
-Rakit programs can now read and write binary data through standard input
+Rakit programs can read command-line arguments, open files by path and
+send diagnostics to standard error. Text literals now work as immutable
+byte slices. The [cat](examples/cat.rakit) and [head](examples/head.rakit)
+examples put these features together. Compile both and use a pipeline
+to show the first two lines of a Rakit source file.
+
+```sh
+./bin/rakitc examples/cat.rakit -o cat
+./bin/rakitc examples/head.rakit -o head
+./cat examples/hello.rakit | ./head 2
+```
+
+```text
+fn main() -> i32 {
+    io.println("Hello, Rakit!")
+```
+
+`./cat` accepts several paths and reads standard input when given no
+arguments or a single dash. It reports errors to standard error and
+continues with the next file. `./head` accepts an optional decimal line
+count, defaults to 10 and rejects counts outside the `u32` range.
+
+### Use an argument as a path
+
+This program prints how many bytes it read in the first block. Pass it
+one path. It checks the result of each operation and closes the file
+even when the read fails.
+
+```rakit
+import std.env
+import std.fs
+
+fn main() -> i32 {
+    if env.arg_count() != 2 {
+        io.write_err("Expected one path\n")
+        return 2
+    }
+    let path = env.arg(1)
+    let fd = fs.open(path)
+    if fd < 0 {
+        io.write_err("Could not open ")
+        io.write_err(path)
+        io.write_err("\n")
+        return 1
+    }
+    var buffer: [u8; 4096] = [0; 4096]
+    let n = fs.read(fd, &mut buffer[..])
+    let closed = fs.close(fd)
+    if n < 0 { return 1 }
+    if closed < 0 { return 1 }
+    io.println(n)
+    return 0
+}
+```
+
+`env.arg_count()` includes the program name at index 0. Both `env.arg(1)`
+and a text literal have type `&[u8]`. Indexing and `.len` work in bytes.
+Arguments preserve the original Linux bytes, including non-UTF-8 names.
+
+The [file functions](docs/language-v0.1.md#file-input) return negative
+Linux error numbers on failure. A read can return fewer bytes than the
+buffer holds. To copy a whole file, keep reading until a nonempty read
+request returns zero, as shown in [cat.rakit](examples/cat.rakit).
+
+## Stream data through a pipe
+
+Rakit programs can read and write binary data through standard input
 and output. The [uppercase filter](examples/upper.rakit) changes only
 ASCII letters. The [word counter](examples/wc.rakit) counts line feeds,
 words separated by ASCII whitespace, and bytes. Both reuse a 4 KiB buffer
@@ -154,15 +220,17 @@ fails compilation. In a function, a failed cast exits with status 106.
 
 The compiler includes the standard modules. You can copy `bin/rakitc` to a
 different directory and use the same imports. Four modules are written
-in Rakit, and the compiler implements `std.io` directly.
+in Rakit. The compiler implements `std.env`, `std.fs` and `std.io` directly.
 
 | Import | Available operations |
 | --- | --- |
 | [`std.math`](std/math.rakit) | `min`, `max` and `clamp` for `i32`, `magnitude` from `i32` to `u32`, and `gcd` for `u64` |
 | [`std.bits`](std/bits.rakit) | `WIDTH`, `count_ones`, `is_power_of_two`, `rotate_left` and `rotate_right` for 64-bit unsigned integers |
-| [`std.ascii`](std/ascii.rakit) | `LF`, `SPACE`, `is_alpha`, `is_digit`, `is_space`, `to_lower` and `to_upper` for bytes |
+| [`std.ascii`](std/ascii.rakit) | `LF`, `SPACE`, `is_alpha`, `is_digit`, `is_space`, `to_lower`, `to_upper` and decimal `parse_u32` |
 | [`std.bytes`](std/bytes.rakit) | `find`, `count`, `equal` and `fill` on byte slices |
-| `std.io` | `read` and `write` for byte slices, `println` for text literals and scalar values. The `io` name works without an import. |
+| [`std.env`](docs/language-v0.1.md#process-arguments) | `arg_count` and `arg` for command-line arguments |
+| [`std.fs`](docs/language-v0.1.md#file-input) | `open`, `read` and `close` for read-only file access |
+| `std.io` | `read`, `write` and `write_err` for byte slices, `println` for shared byte slices and scalars. The `io` name also works without an import. |
 
 The [letter counter](examples/stdlib.rakit) uses a bit mask to count the
 distinct letters in six ASCII bytes, ignoring case. It prints **5**.
@@ -318,6 +386,8 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [cat.rakit](examples/cat.rakit) | Concatenate files and standard input in argument order | 0 on success, 1 on input failure |
+| [head.rakit](examples/head.rakit) | Read the first N lines from standard input | 0 on success, 2 for invalid arguments |
 | [wc.rakit](examples/wc.rakit) | Count lines, words and bytes across read boundaries | 0 |
 | [upper.rakit](examples/upper.rakit) | Convert ASCII to uppercase in place and stream the result | 0 |
 | [telemetry/main.rakit](examples/telemetry/main.rakit) | Convert a sensor reading using a local module and checked casts | 0 |
@@ -381,17 +451,18 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.5 supports multi-file programs with integer and boolean values,
+Version 0.0.6 supports multi-file programs with integer and boolean values,
 compile-time constants, mutable locals, fixed arrays, structs, scoped
-references, borrowed slices, functions, recursion, branches, loops and
-standard input and output.
+references, borrowed slices, functions, recursion, branches, loops,
+command-line arguments, standard streams and read-only file access.
 Generated programs use Linux system calls and require no C runtime or
 garbage collector.
 
-References are typed, non-null pointers to live stack storage. The compiler
-uses lexical borrow scopes and treats each array or struct as one borrowable
-region. It rejects reference returns and moves of outer aggregates inside
+Text literals and command-line arguments provide read-only byte slices
+that live for the duration of the process. For local storage, the compiler
+uses lexical borrow scopes and treats each array or struct as one region.
+It rejects reference returns and moves of outer aggregates inside
 loops. Struct fields must be scalars. Pass structs by reference to functions.
-Raw pointers, heap allocation, general string values, opening files by path,
+Raw pointers, heap allocation, growable strings, writing files by path,
 inline assembly and self-hosting remain future work. See the
 [language draft](docs/language-v0.1.md) for implementation limits.

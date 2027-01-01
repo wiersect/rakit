@@ -1,17 +1,12 @@
 
-; Read up to RDX bytes from standard input into RSI. A short read is final.
+; Read at most RDX bytes from descriptor EDI into RSI. Return the raw Linux
+; result so the caller can choose whether to propagate an error or exit.
 rakit_read:
     xor eax, eax
     test rdx, rdx
     jz .done
-    xor edi, edi
     syscall
     cmp rax, -4
     je rakit_read
-    test rax, rax
-    js .failed
 .done:
     ret
-.failed:
-    mov edi, 107
-    jmp rakit_exit

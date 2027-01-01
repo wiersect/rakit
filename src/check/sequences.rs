@@ -87,11 +87,18 @@ impl Checker<'_> {
         ))
     }
 
-    fn sequence(&self, base: &Expr, write: bool) -> Result<(Slot, Scalar)> {
+    pub(super) fn sequence_base(&mut self, base: &Expr) -> Result<(Slot, bool)> {
+        if self.is_byte_source(base) {
+            return Ok((self.reference(base, false)?, false));
+        }
         let (_, binding) = self.place(base)?;
-        let slot = binding.slot;
+        Ok((binding.slot, binding.mutable))
+    }
+
+    fn sequence(&mut self, base: &Expr, write: bool) -> Result<(Slot, Scalar)> {
+        let (slot, mutable) = self.sequence_base(base)?;
         let (element, writable) = match self.ir.slots[slot] {
-            Type::Array(s, _) => (s, binding.mutable),
+            Type::Array(s, _) => (s, mutable),
             Type::ArrayRef(s, _, mutable) | Type::Slice(s, mutable) => (s, mutable),
             _ => {
                 return Err(Diagnostic::new(

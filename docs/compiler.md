@@ -1,4 +1,4 @@
-# Inside rakitc 0.0.5
+# Inside rakitc 0.0.6
 
 The Rust bootstrap compiler builds a Rakit entry file and its imports into
 one Linux x86-64 program. The [library](../src/lib.rs) has two entry points.
@@ -19,6 +19,7 @@ uses `compile_file` and invokes external tools only for native builds.
 | Tokenization | [lexer.rs](../src/lexer.rs) | Recognize tokens and preserve byte ranges in UTF-8 input |
 | Parsing | [parser.rs](../src/parser.rs), [ast.rs](../src/ast.rs) | Build a syntax tree with source spans and operator precedence |
 | Name resolution | [modules/resolve.rs](../src/modules/resolve.rs) | Check visibility and qualify names across modules |
+| Built-in functions | [builtins.rs](../src/builtins.rs) | Share exported names, signatures and IR instructions for process and I/O operations |
 | Struct layout | [layout.rs](../src/layout.rs) | Compute field offsets, size and alignment in bytes |
 | Constant evaluation | [constants.rs](../src/constants.rs) | Resolve dependencies and evaluate typed scalar constants |
 | Semantic analysis | [check.rs](../src/check.rs) | Resolve signatures and bindings, check types and control flow, and lower expressions |
@@ -44,9 +45,13 @@ diagnostic spans back to the corresponding source before rendering them.
 The compiler embeds the Rakit sources for [std.math](../std/math.rakit),
 [std.ascii](../std/ascii.rakit), [std.bits](../std/bits.rakit) and
 [std.bytes](../std/bytes.rakit). Editing these files requires rebuilding
-the compiler. The compiler recognizes
-`io.read`, `io.write` and `io.println` directly. Importing `std.io` allows
-an alias such as `import std.io as stream`.
+the compiler.
+
+The loader obtains the exports of `std.env`, `std.fs` and `std.io` from
+the built-in function table. After resolving aliases, the checker uses
+each function's signature to check arguments and borrows. It then emits
+the corresponding IR instruction directly. The parser also recognizes
+the `io` prefix without an import and handles `io.println` as a statement.
 
 The loader processes dependencies before their importers. Each module
 exports its `pub` functions, structs and constants. An alias is local to the
@@ -337,6 +342,52 @@ An exclusive slice borrows the whole source binding, even when it
 covers only part of the data. Borrowing a mutable subslice also suspends
 access through the parent slice for the duration of that borrow.
 
+## Byte literals and process arguments
+
+A text literal in a value position produces a read-only `&[u8]`. The
+`Bytes` instruction stores a pointer to the literal in `.rodata` and its
+UTF-8 byte length in a slice slot. For example, `"Aλ\0"` occupies four
+bytes, including the explicit NUL. The compiler adds no terminator or
+newline to that value. Empty literals have length zero. Indexing and
+slicing operate on bytes and can split a UTF-8 sequence.
+
+When the IR contains `ArgCount` or `Arg`, the backend saves the initial
+Linux stack pointer in `r15` before calling `main`. No generated function
+or I/O helper changes this register. Programs that use neither instruction
+skip this step.
+
+- `env.arg_count()` reads the argument count at `[r15]` as an `i32`. The
+  count includes the program name at index zero.
+- `env.arg(i)` passes an `i32` index to the
+  [argument helper](../src/backend/argument.asm). An unsigned comparison
+  rejects negative indices and indices at or above the count. The helper
+  loads the pointer at `r15 + 8 + i * 8` and scans to the first NUL.
+  The returned `&[u8]` excludes that terminator and preserves arbitrary
+  argument bytes, including non-UTF-8 input.
+
+Both sources live for the duration of the process. Their slice descriptors
+use ordinary frame slots. User-defined functions still return only scalars.
+
+## Read-only file access
+
+The `std.fs` functions use Linux file descriptors represented as `i32`.
+They return negative Linux error numbers on failure. The caller checks
+the result and closes each descriptor it opens.
+
+| Call | Behavior |
+| --- | --- |
+| `fs.open(path)` | Open a shared byte slice as a read-only path. Return a nonnegative descriptor on success. |
+| `fs.read(fd, buffer)` | Read once into a mutable byte slice, retrying an interrupted call. Return the byte count, or zero at EOF or for an empty buffer. |
+| `fs.close(fd)` | Issue one close system call and return zero on success. Linux may release the descriptor even if the call reports an interruption, so the backend never retries it. |
+
+The [open helper](../src/backend/open.asm) rejects paths longer than
+4095 bytes with `-36` and embedded NUL bytes with `-22`. It copies the
+selected path bytes into a temporary 4096-byte stack buffer, adds a
+terminating NUL and calls Linux `open` with read-only flags. It retries
+on `EINTR` and releases the buffer before returning. File reads and
+standard input share the same read loop. Only `io.read` converts a
+negative result to exit status 107.
+
 ## Standard input and output
 
 The following loop copies raw bytes until end of input. It handles short
@@ -362,18 +413,22 @@ without a system call. Both helpers retry interrupted calls.
 - [Read](../src/backend/read.asm) takes `&mut [u8]` and reads from file
   descriptor 0. It returns after one successful read, including a short
   read. For a nonempty request, zero means end of input.
-- [Write](../src/backend/write.asm) takes `&[u8]` and writes to file
-  descriptor 1. After a partial write, it advances the pointer and
-  retries with the remaining bytes. It returns the original length
-  without adding a newline or interpreting the bytes as text.
+- `io.write` and `io.write_err` use the same
+  [write helper](../src/backend/write.asm) for standard output
+  (descriptor 1) and standard error (descriptor 2). Both accept `&[u8]`.
+  After a partial write, the helper advances the pointer and retries
+  with the remaining bytes. It returns the original length without
+  adding a newline or interpreting the bytes as text.
 
 ### Formatted output
 
-The parser recognizes `io.println` as a statement. The checker lowers
-a text literal to `PrintText` and a scalar expression to `PrintValue`. The
-[output emitter](../src/backend/output.rs) generates only the helpers the
-program uses. Literal text goes into the read-only section as numeric UTF-8
-bytes. The assembler never interprets the source text as instructions.
+The checker lowers `io.println` on a text literal to `PrintText`, on a
+shared byte slice to `PrintBytes` and on a scalar to `PrintValue`.
+`PrintText` appends a line feed to the literal in the read-only section.
+`PrintBytes` writes the selected bytes and then a separate line feed,
+including for an empty slice. The [output emitter](../src/backend/output.rs)
+encodes literal bytes as numbers so the assembler never interprets the
+source text as instructions. It generates only the helpers the program uses.
 
 The output emitter sign-extends narrow signed integers and zero-extends
 narrow unsigned integers into `rax`. It loads 64-bit values directly.
@@ -393,8 +448,8 @@ Formatted output appends a newline and uses the same write helper.
 | ---: | --- |
 | 101 | Checked arithmetic overflow, including `MIN / -1` and `MIN % -1` for signed integers |
 | 102 | Division or remainder by zero |
-| 103 | Array or slice index out of bounds, or invalid slice range |
-| 104 | Output failed or the write made no progress |
+| 103 | Array, slice or process argument index out of bounds, or invalid slice range |
+| 104 | Standard output or standard error write failed or made no progress |
 | 105 | Shift count below zero or at least the operand width in bits |
 | 106 | Integer cast would change the mathematical value |
 | 107 | Standard input read failed |
@@ -441,9 +496,9 @@ higher addresses from the start of their slot.
 Each function saves `rbp` and rounds its slot area up to 16 bytes for
 call alignment. The checker uses the backend's `frame_size` calculation
 to reject a padded slot area larger than **1 MiB per function**. This
-limit excludes the return address and saved frame pointer. Deep recursion
-can still exhaust the process stack. The backend marks the stack
-non-executable.
+limit excludes the return address, saved frame pointer and helper-local
+storage such as the path buffer in `fs.open`. Deep recursion can still
+exhaust the process stack. The backend marks the stack non-executable.
 
 ## Current limitations
 
@@ -484,9 +539,9 @@ cargo test --release --locked --offline
 
 Formatting and linting require Rustfmt and Clippy. The native test suite
 also needs Linux x86-64, NASM, GNU ld and an executable temporary
-directory. Native tests check exit status, exact output and empty standard
-error. Arithmetic tests compare full-width values inside Rakit before
-reducing the outcome to a small exit code.
+directory. Native tests check exit status and the exact bytes written to
+standard output and standard error. Arithmetic tests compare full-width
+values inside Rakit before reducing the outcome to a small exit code.
 
 | Test group | Focus |
 | --- | --- |
@@ -497,17 +552,20 @@ reducing the outcome to a small exit code.
 | [Module tests](../tests/modules.rs) | Import resolution, aliases, visibility, cycles and diagnostic locations |
 | [Slice tests](../tests/slices.rs) | Repeated arrays, range checks, nested borrows and register limits |
 | [Stream tests](../tests/streams.rs) | Binary data, partial reads, EOF, empty buffers and descriptor failures |
+| [Process tests](../tests/process.rs) | Byte literals, argument indexing, non-UTF-8 arguments and standard error |
+| [File tests](../tests/files.rs) | Binary file reads, path validation, descriptor errors and short reads |
+| [Example tool tests](../tests/tools.rs) | Combining input streams, line limits and decimal parsing |
 | [Command-line tests](../tests/cli.rs) | Text output without external tools, source preservation, errors and temporary files |
 | [Native tests](../tests/native.rs) | ELF execution, integer widths, shifts, struct layout, recursion, loops, mixed arguments, borrowing, traps and exact output |
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.5 adds
-   borrowed slices, repeated arrays and byte streams. The standard math,
-   ASCII, bit and byte helpers are written in Rakit. Keep accepted and
-   rejected programs as a common test suite for future compilers.
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.6 adds
+   byte literals, process arguments, file reads and standard error. The
+   standard math, ASCII, bit and byte helpers are written in Rakit. Keep
+   accepted and rejected programs as a common test suite for future compilers.
 2. **Stage 1, planned.** Extend Rakit with facilities for representing
-   syntax trees, reading source files and writing output. Write a second
+   syntax trees and writing output files. Write a second
    compiler in Rakit. Build it with Stage 0 and run the same tests with
    both compilers.
 3. **Stage 2, planned.** Use the Stage 1 binary to rebuild its Rakit sources.

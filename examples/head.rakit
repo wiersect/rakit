@@ -1,0 +1,34 @@
+import std.ascii
+import std.env
+
+// Print the first N lines of standard input. Default to ten.
+fn main() -> i32 {
+    var remaining: u32 = 10
+    if env.arg_count() > 2 {
+        io.write_err("Usage: head [line_count]\n")
+        return 2
+    }
+    if env.arg_count() == 2 {
+        if !ascii.parse_u32(env.arg(1), &mut remaining) {
+            io.write_err("Expected a line count from 0 to 4294967295\n")
+            return 2
+        }
+    }
+
+    var buffer: [u8; 4096] = [0; 4096]
+    while remaining != 0 {
+        let n = io.read(&mut buffer[..])
+        if n == 0 { break }
+        var end = 0
+        while end < n {
+            let byte = buffer[end]
+            end = end + 1
+            if byte == ascii.LF {
+                remaining = remaining - 1
+                if remaining == 0 { break }
+            }
+        }
+        io.write(&buffer[..end])
+    }
+    return 0
+}

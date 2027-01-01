@@ -6,6 +6,7 @@
 //! ```
 mod ast;
 mod backend;
+mod builtins;
 mod check;
 mod constants;
 mod diagnostic;

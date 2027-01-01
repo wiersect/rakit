@@ -1,12 +1,13 @@
 
-; Write all RDX bytes at RSI to standard output and return the total count.
+; Write all RDX bytes at RSI to descriptor EDI and return the total count.
 rakit_write:
+    mov edi, 1
+rakit_write_fd:
     mov r8, rdx
     test rdx, rdx
     jz .done
 .retry:
     mov eax, 1
-    mov edi, 1
     syscall
     cmp rax, -4
     je .retry
