@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    io.println("Hello, Rakit!")
+    return 0
+}

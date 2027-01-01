@@ -1,0 +1,12 @@
+[package]
+name = "rakitc"
+version = "0.0.2"
+edition = "2021"
+rust-version = "1.74"
+description = "The Rust bootstrap compiler for the Rakit programming language"
+publish = false
+
+[dependencies]
+
+[profile.release]
+strip = "symbols"

@@ -1,0 +1,14 @@
+fn main() -> i32 {
+    let initial = [7, 8, 9]
+    var buffer = initial
+
+    // The exclusive borrow lasts until the closing brace.
+    {
+        let middle = &mut buffer[1]
+        *middle = *middle * 2
+    }
+
+    let first = &buffer[0]
+    let last = &buffer[2]
+    return *first + buffer[1] + *last
+}

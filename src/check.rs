@@ -1,0 +1,437 @@
+//! Resolve names, check types and control flow, and lower into typed slots.
+use crate::ast::{self, Binary, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
+use crate::diagnostic::{Diagnostic, Span};
+use crate::ir::{Function, Inst, Label, Slot};
+use std::collections::{HashMap, HashSet};
+
+mod storage;
+
+#[derive(Clone, Copy)]
+struct Binding {
+    slot: Slot,
+    mutable: bool,
+    loop_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Loan {
+    owner: Slot,
+    exclusive: bool,
+}
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+type Signatures<'a> = HashMap<&'a str, &'a ast::Function>;
+
+pub fn lower(source: &[ast::Function]) -> Result<Vec<Function>> {
+    // Collect every signature first so forward calls and recursion work.
+    let mut functions = HashMap::new();
+    for function in source {
+        let name = &function.name;
+        if functions.insert(name.text.as_str(), function).is_some() {
+            return Err(Diagnostic::new(
+                name.span,
+                format!("duplicate function '{}'", name.text),
+            ));
+        }
+        if function.result.scalar().is_none() {
+            return Err(Diagnostic::new(
+                name.span,
+                "functions must return a scalar value, references and arrays cannot escape",
+            ));
+        }
+        for (param, ty) in &function.params {
+            if matches!(ty, Type::Array(..)) {
+                return Err(Diagnostic::new(
+                    param.span,
+                    "pass an array by reference using &[T; N] or &mut [T; N]",
+                ));
+            }
+        }
+        if function.params.len() > 6 {
+            return Err(Diagnostic::new(
+                name.span,
+                "a function can take at most six parameters",
+            ));
+        }
+    }
+    let Some(main) = functions.get("main") else {
+        return Err(Diagnostic::new(
+            Span::new(0, 0),
+            "missing entry point 'fn main() -> i32'",
+        ));
+    };
+    if !main.params.is_empty() || main.result != Type::I32 {
+        return Err(Diagnostic::new(
+            main.name.span,
+            "the entry point must be 'fn main() -> i32'",
+        ));
+    }
+
+    source
+        .iter()
+        .map(|function| Checker::new(&functions, function).finish(function))
+        .collect()
+}
+
+struct Checker<'a> {
+    functions: &'a Signatures<'a>,
+    scopes: Vec<HashMap<&'a str, Binding>>,
+    loans: Vec<Loan>,
+    moved: HashSet<&'a str>,
+    loops: Vec<(Label, Label)>,
+    ir: Function,
+    next_label: Label,
+}
+
+impl<'a> Checker<'a> {
+    fn new(functions: &'a Signatures<'a>, function: &ast::Function) -> Self {
+        Self {
+            functions,
+            scopes: vec![HashMap::new()],
+            loans: Vec::new(),
+            moved: HashSet::new(),
+            loops: Vec::new(),
+            ir: Function {
+                name: function.name.text.clone(),
+                params: function.params.len(),
+                result: function.result,
+                slots: Vec::new(),
+                body: Vec::new(),
+            },
+            next_label: 0,
+        }
+    }
+
+    fn finish(mut self, function: &'a ast::Function) -> Result<Function> {
+        for (name, ty) in &function.params {
+            let slot = self.slot(*ty);
+            self.bind(name, slot, false)?;
+        }
+        if !self.block(&function.body)? {
+            return Err(Diagnostic::new(
+                function.name.span,
+                format!(
+                    "function '{}' must return {} on every path",
+                    function.name.text, function.result
+                ),
+            ));
+        }
+        if crate::backend::frame_size(&self.ir.slots) > 1024 * 1024 {
+            return Err(Diagnostic::new(
+                function.name.span,
+                "stack frame exceeds the 1 MiB per-function limit",
+            ));
+        }
+        Ok(self.ir)
+    }
+
+    fn slot(&mut self, ty: Type) -> Slot {
+        let index = self.ir.slots.len();
+        self.ir.slots.push(ty);
+        index
+    }
+
+    fn label(&mut self) -> Label {
+        let label = self.next_label;
+        self.next_label += 1;
+        label
+    }
+
+    fn lookup(&self, name: &str) -> Option<Binding> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn bind(&mut self, name: &'a Name, slot: Slot, mutable: bool) -> Result<()> {
+        if self.lookup(&name.text).is_some() {
+            return Err(Diagnostic::new(
+                name.span,
+                format!("duplicate binding '{}': choose a different name", name.text),
+            ));
+        }
+        self.scopes.last_mut().unwrap().insert(
+            &name.text,
+            Binding {
+                slot,
+                mutable,
+                loop_depth: self.loops.len(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The result is true if control cannot fall through the end of the block.
+    fn block(&mut self, stmts: &'a [Stmt]) -> Result<bool> {
+        let base = self.loans.len();
+        self.scopes.push(HashMap::new());
+        let mut terminated = false;
+        for stmt in stmts {
+            if terminated {
+                return Err(Diagnostic::new(stmt.span, "unreachable statement"));
+            }
+            match &stmt.kind {
+                StmtKind::Let(name, annotation, expr) | StmtKind::Var(name, annotation, expr) => {
+                    let mutable = matches!(stmt.kind, StmtKind::Var(..));
+                    self.declare(name, *annotation, expr, mutable)?;
+                }
+                StmtKind::Assign(target, value) => self.assign(target, value)?,
+                StmtKind::Call(expr) => {
+                    self.expr(expr, None)?;
+                }
+                StmtKind::PrintText(text) => self.ir.body.push(Inst::PrintText(text.clone())),
+                StmtKind::PrintValue(expr) => {
+                    let value = self.expr(expr, None)?;
+                    self.ir.body.push(Inst::PrintValue(value));
+                }
+                StmtKind::Return(expr) => {
+                    let result = self.expr(expr, Some(self.ir.result))?;
+                    self.ir.body.push(Inst::Return(result));
+                    terminated = true;
+                }
+                StmtKind::Block(body) => terminated = self.block(body)?,
+                StmtKind::If(condition, yes, no) => {
+                    terminated = self.conditional(condition, yes, no)?;
+                }
+                StmtKind::While(condition, body) => {
+                    let start = self.label();
+                    let end = self.label();
+                    self.ir.body.push(Inst::Mark(start));
+                    let value = self.expr(condition, Some(Type::Bool))?;
+                    self.ir.body.push(Inst::JumpIfFalse(value, end));
+                    self.loops.push((start, end));
+                    if !self.block(body)? {
+                        self.ir.body.push(Inst::Jump(start));
+                    }
+                    self.loops.pop();
+                    self.ir.body.push(Inst::Mark(end));
+                }
+                StmtKind::Break | StmtKind::Continue => {
+                    let Some(&(start, end)) = self.loops.last() else {
+                        return Err(Diagnostic::new(
+                            stmt.span,
+                            "break and continue require an enclosing loop",
+                        ));
+                    };
+                    let target = if matches!(stmt.kind, StmtKind::Break) {
+                        end
+                    } else {
+                        start
+                    };
+                    self.ir.body.push(Inst::Jump(target));
+                    terminated = true;
+                }
+            }
+        }
+        self.loans.truncate(base);
+        for name in self.scopes.pop().unwrap().keys() {
+            self.moved.remove(name);
+        }
+        Ok(terminated)
+    }
+
+    fn conditional(&mut self, condition: &Expr, yes: &'a [Stmt], no: &'a [Stmt]) -> Result<bool> {
+        let value = self.expr(condition, Some(Type::Bool))?;
+        let otherwise = self.label();
+        self.ir.body.push(Inst::JumpIfFalse(value, otherwise));
+        let before = self.moved.clone();
+        let yes_ends = self.block(yes)?;
+        let end = if !yes_ends && !no.is_empty() {
+            let end = self.label();
+            self.ir.body.push(Inst::Jump(end));
+            Some(end)
+        } else {
+            None
+        };
+        self.ir.body.push(Inst::Mark(otherwise));
+
+        // Both arms start with the same owners. Only arms that fall through
+        // can make a binding unavailable after the join.
+        let after_yes = std::mem::replace(&mut self.moved, before);
+        let no_ends = self.block(no)?;
+        if no_ends {
+            self.moved = after_yes;
+        } else if !yes_ends {
+            self.moved.extend(after_yes);
+        }
+        if let Some(end) = end {
+            self.ir.body.push(Inst::Mark(end));
+        }
+        Ok(yes_ends && no_ends)
+    }
+
+    // A number has no intrinsic signedness. Look through arithmetic on either
+    // side of an operator before defaulting a literal-only expression to i32.
+    fn hint(&self, expr: &Expr) -> Option<Type> {
+        match &expr.kind {
+            ExprKind::Int(_) => None,
+            ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) => Some(Type::Bool),
+            ExprKind::Unary(Unary::Neg, _) => Some(Type::I32),
+            ExprKind::Var(name) => self.lookup(name).map(|b| self.ir.slots[b.slot]),
+            ExprKind::Len(_) => Some(Type::I32),
+            ExprKind::Deref(e) => match self.hint(e) {
+                Some(Type::Ref(s, _)) => Some(s.into()),
+                _ => None,
+            },
+            ExprKind::Index(e, _) => self.hint(e)?.element().map(Type::from),
+            ExprKind::Array(_) | ExprKind::Borrow(..) => None,
+            ExprKind::Call(name, _) => self.functions.get(name.as_str()).map(|f| f.result),
+            ExprKind::Binary(op, _, _) if op.is_comparison() => Some(Type::Bool),
+            ExprKind::Binary(_, left, right) => self.hint(left).or_else(|| self.hint(right)),
+        }
+    }
+
+    fn constant(&mut self, ty: Type, bits: u32) -> Slot {
+        let slot = self.slot(ty);
+        self.ir.body.push(Inst::Const(slot, bits));
+        slot
+    }
+
+    fn expr(&mut self, expr: &Expr, expected: Option<Type>) -> Result<Slot> {
+        let span = expr.span;
+        let slot = match &expr.kind {
+            ExprKind::Int(n) => {
+                let ty = if expected == Some(Type::U32) {
+                    Type::U32
+                } else {
+                    Type::I32
+                };
+                if *n > u32::MAX as u64 || (ty == Type::I32 && *n > i32::MAX as u64) {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("integer literal {n} does not fit in {ty}"),
+                    ));
+                }
+                self.constant(ty, *n as u32)
+            }
+            ExprKind::Bool(value) => self.constant(Type::Bool, u32::from(*value)),
+            ExprKind::Var(_) => self.read_binding(expr)?,
+            ExprKind::Index(base, index) => {
+                let (ptr, _) = self.index_address(base, index, false)?;
+                self.load(ptr)
+            }
+            ExprKind::Len(base) => {
+                let (_, binding) = self.place(base)?;
+                self.access(binding.slot, false, base.span)?;
+                let len = self.ir.slots[binding.slot].len().ok_or_else(|| {
+                    Diagnostic::new(span, ".len requires an array or array reference")
+                })?;
+                self.constant(Type::I32, len as u32)
+            }
+            ExprKind::Deref(ptr) => {
+                let slot = self.deref(ptr, false)?;
+                self.load(slot)
+            }
+            ExprKind::Array(_) => {
+                return Err(Diagnostic::new(
+                    span,
+                    "an array literal must initialize a binding",
+                ))
+            }
+            ExprKind::Borrow(..) => {
+                return Err(Diagnostic::new(
+                    span,
+                    "use a borrow in a reference binding or function argument",
+                ))
+            }
+            ExprKind::Call(name, args) => {
+                let Some(&callee) = self.functions.get(name.as_str()) else {
+                    return Err(Diagnostic::new(span, format!("unknown function '{name}'")));
+                };
+                if args.len() != callee.params.len() {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!(
+                            "wrong number of arguments to '{name}': expected {}, found {}",
+                            callee.params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                let mut inputs = Vec::with_capacity(args.len());
+                // Keep each reference argument borrowed until the entire call
+                // finishes, including evaluation of subsequent arguments.
+                let base = self.loans.len();
+                for (arg, (_, ty)) in args.iter().zip(&callee.params) {
+                    let input = if ty.is_ref() {
+                        let slot = self.reference(arg, true)?;
+                        self.require(slot, Some(*ty), arg.span)?;
+                        slot
+                    } else {
+                        self.expr(arg, Some(*ty))?
+                    };
+                    inputs.push(input);
+                }
+                self.loans.truncate(base);
+                let slot = self.slot(callee.result);
+                self.ir.body.push(Inst::Call(slot, name.clone(), inputs));
+                slot
+            }
+            ExprKind::Unary(Unary::Neg, arg) if matches!(arg.kind, ExprKind::Int(_)) => {
+                // The magnitude of i32::MIN is one greater than i32::MAX.
+                let ExprKind::Int(n) = arg.kind else {
+                    unreachable!()
+                };
+                if n > (1u64 << 31) {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("integer literal -{n} does not fit in i32"),
+                    ));
+                }
+                self.constant(Type::I32, (n as u32).wrapping_neg())
+            }
+            ExprKind::Unary(op, arg) => {
+                let ty = match op {
+                    Unary::Neg => Type::I32,
+                    Unary::Not => Type::Bool,
+                };
+                let input = self.expr(arg, Some(ty))?;
+                let slot = self.slot(ty);
+                self.ir.body.push(Inst::Unary(slot, *op, input));
+                slot
+            }
+            ExprKind::Binary(op, left, right) => {
+                let context = expected.filter(|ty| !op.is_comparison() && *ty != Type::Bool);
+                let operand = context
+                    .or_else(|| self.hint(left))
+                    .or_else(|| self.hint(right))
+                    .unwrap_or(Type::I32);
+                if operand.scalar().is_none() {
+                    return Err(Diagnostic::new(span, "operators require scalar values"));
+                }
+                if operand == Type::Bool && !matches!(op, Binary::Eq | Binary::Ne) {
+                    return Err(Diagnostic::new(
+                        span,
+                        "this operator requires integer operands",
+                    ));
+                }
+                let a = self.expr(left, Some(operand))?;
+                let b = self.expr(right, Some(operand))?;
+                let ty = if op.is_comparison() {
+                    Type::Bool
+                } else {
+                    operand
+                };
+                let slot = self.slot(ty);
+                self.ir.body.push(Inst::Binary(slot, *op, a, b));
+                slot
+            }
+        };
+        self.require(slot, expected, span)?;
+        Ok(slot)
+    }
+
+    fn require(&self, slot: Slot, expected: Option<Type>, span: Span) -> Result<()> {
+        if let Some(ty) = expected {
+            let actual = self.ir.slots[slot];
+            if actual != ty {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("expected {ty}, found {actual}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}

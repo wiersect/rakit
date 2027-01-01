@@ -1,0 +1,13 @@
+// A 32-bit hardware counter can wrap between two readings.
+fn elapsed(start: u32, end: u32) -> u32 {
+    return sub.wrap(end, start)
+}
+
+fn main() -> i32 {
+    let ticks = elapsed(4294967294, 3)
+    if ticks == 5 {
+        return 0
+    } else {
+        return 1
+    }
+}

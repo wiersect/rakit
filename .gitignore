@@ -1,0 +1,15 @@
+/target/
+/bin/
+/main
+/main.asm
+/main.ir
+/examples/main
+/examples/counter
+/examples/factorial
+.rakitc-*/
+/main.o
+/examples/readings
+/examples/ownership
+/examples/hello
+/hello
+/readings
