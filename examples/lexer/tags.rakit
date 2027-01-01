@@ -58,6 +58,7 @@ pub const OR: u8 = 153
 pub const EQUALITY: u8 = 154
 pub const RELATION: u8 = 155
 pub const SHIFT: u8 = 156
+pub const UPDATE: u8 = 157
 
 fn keyword(word: &[u8]) -> u8 {
     if bytes.equal(word, "import") { return IMPORT }
@@ -100,5 +101,6 @@ pub fn classify(source: &[u8], token: &scan.Token) -> u8 {
     if bytes.equal(word, "||") { return OR }
     if bytes.equal(word, "==") || bytes.equal(word, "!=") { return EQUALITY }
     if bytes.equal(word, "<=") || bytes.equal(word, ">=") { return RELATION }
+    if word[word.len - 1] == EQUAL { return UPDATE }
     return SHIFT
 }

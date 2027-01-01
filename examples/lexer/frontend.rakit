@@ -1,0 +1,73 @@
+import input
+import scan
+import syntax
+import tags
+import tree
+import render
+
+// Emit the byte range of the name, then the declaration header.
+// Imports and function bodies have already been parsed.
+fn print_entry(source: &[u8], tokens: &[scan.Token], start: i32) -> i32 {
+    var last = start
+    if tags.classify(source, &tokens[last]) == tags.PUB { last += 1 }
+    if tags.classify(source, &tokens[last]) == tags.PACKED { last += 1 }
+    last += 1
+    input.write_offset(tokens[last].start, false)
+    io.write("..")
+    input.write_offset(tokens[last].end, false)
+    var i = start
+    while i <= last {
+        io.write(" ")
+        io.write(&source[tokens[i].start..tokens[i].end])
+        i += 1
+    }
+    io.write("\n")
+    return 0
+}
+
+fn report(p: &syntax.Cursor, tokens: &[scan.Token], end: i32) -> i32 {
+    var offset = end
+    if p.pos < tokens.len { offset = tokens[p.pos].start }
+    if p.limit {
+        io.write_err("Nesting limit exceeded at byte ")
+    } else {
+        io.write_err("Syntax error at byte ")
+    }
+    input.write_offset(offset, true)
+    io.write_err("\n")
+    return 1
+}
+
+pub fn run(show_tree: bool) -> i32 {
+    var buffer: [u8; 65536] = [0; 65536]
+    let used = input.read(&mut buffer[..])
+    if used < 0 { return -used }
+    let source = &buffer[..used]
+    var tokens = [scan.Token { start: 0, end: 0, kind: 0 }; 8192]
+    let count = input.tokenize(source, &mut tokens[..])
+    if count < 0 { return -count }
+
+    var kinds: [u8; 8192] = [0; 8192]
+    var i = 0
+    while i < count {
+        kinds[i] = tags.classify(source, &tokens[i])
+        i += 1
+    }
+
+    // The same parsed module supports both views. Do not emit partial
+    // results when an input fails inside a declaration.
+    var nodes = [tree.Node { kind: 0, end: 0, first: -1, last: -1, next: -1 }; 8193]
+    var p = syntax.Cursor { pos: 0, height: 0, root: -1, limit: false }
+    if !syntax.parse(&kinds[..count], &mut p, &mut nodes) {
+        return report(&p, &tokens[..count], used)
+    }
+    if show_tree {
+        return render.children(source, &tokens, &nodes, tree.MODULE, 0)
+    }
+    var entry = nodes[tree.MODULE].first
+    while entry >= 0 {
+        print_entry(source, &tokens[..count], entry)
+        entry = nodes[entry].next
+    }
+    return 0
+}

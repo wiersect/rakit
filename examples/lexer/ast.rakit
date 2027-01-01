@@ -1,0 +1,5 @@
+import frontend
+
+fn main() -> i32 {
+    return frontend.run(true)
+}

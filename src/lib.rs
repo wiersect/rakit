@@ -15,6 +15,7 @@ mod layout;
 mod lexer;
 mod modules;
 mod parser;
+mod tree;
 
 pub use diagnostic::{Diagnostic, Span};
 pub use lexer::token_listing;
@@ -40,6 +41,12 @@ pub fn compile_file(path: impl AsRef<std::path::Path>) -> Result<Program, String
 /// imports. A library file can be inspected without defining a main function.
 pub fn outline_file(path: impl AsRef<std::path::Path>) -> Result<String, String> {
     modules::outline(path.as_ref())
+}
+
+/// Render the entry file's abstract syntax tree after resolving imports.
+/// Preserves source spellings and requires neither type checking nor a main function.
+pub fn ast_file(path: impl AsRef<std::path::Path>) -> Result<String, String> {
+    modules::ast(path.as_ref())
 }
 
 fn compile_module(syntax: &ast::Module) -> Result<Program, Diagnostic> {

@@ -105,20 +105,24 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
             }
             b'<' | b'>' | b'.' | b'&' | b'|' if bytes.get(i) == Some(&byte) => {
                 i += 1;
+                if matches!(byte, b'<' | b'>') && bytes.get(i) == Some(&b'=') {
+                    i += 1;
+                }
                 Kind::Symbol
             }
             b'-' if bytes.get(i) == Some(&b'>') => {
                 i += 1;
                 Kind::Symbol
             }
-            b'!' | b'=' | b'<' | b'>' => {
+            b'!' | b'=' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' => {
                 if bytes.get(i) == Some(&b'=') {
                     i += 1;
                 }
                 Kind::Symbol
             }
-            b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')' | b'{' | b'}' | b':' | b',' | b'.'
-            | b';' | b'[' | b']' | b'&' | b'|' | b'^' | b'~' => Kind::Symbol,
+            b'(' | b')' | b'{' | b'}' | b':' | b',' | b'.' | b';' | b'[' | b']' | b'~' => {
+                Kind::Symbol
+            }
             _ => {
                 // Mark the entire character so diagnostics always use UTF-8 boundaries.
                 let ch = source[start..].chars().next().unwrap();
@@ -189,6 +193,26 @@ mod tests {
         );
         for token in tokens {
             assert_eq!(&source[token.span.start..token.span.end], token.text);
+        }
+    }
+
+    #[test]
+    fn compound_symbols_use_the_longest_valid_spelling() {
+        let source = "x<<=2 >>= += -= *= /= %= &= |= ^= //= skip\n<< >> <= >= -> &&= ||= + =";
+        let tokens = lex(source).unwrap();
+        let spellings: Vec<_> = tokens.iter().map(|token| token.text).collect();
+        assert_eq!(
+            spellings,
+            [
+                "x", "<<=", "2", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>",
+                "<=", ">=", "->", "&&", "=", "||", "=", "+", "=", ""
+            ]
+        );
+        for token in &tokens[1..tokens.len() - 1] {
+            assert_eq!(&source[token.span.start..token.span.end], token.text);
+            if token.text != "2" {
+                assert_eq!(token.kind, Kind::Symbol);
+            }
         }
     }
 

@@ -12,7 +12,7 @@ Usage: rakitc [OPTIONS] <FILE.rakit>
 By default, build a Linux x86-64 executable beside the source file.
 
   --check             Check the program without writing output
-  --emit MODE         Output tokens, outline, layout, ir, asm, or exe (default)
+  --emit MODE         Output tokens, outline, ast, layout, ir, asm, or exe (default)
   -o PATH             Set the output path (text defaults to standard output)
   -h, --help          Print this help
   -V, --version       Print the compiler version";
@@ -22,6 +22,7 @@ enum Mode {
     Check,
     Tokens,
     Outline,
+    Ast,
     Layout,
     Ir,
     Asm,
@@ -60,23 +61,23 @@ fn run() -> Result<(), String> {
                 if mode.is_some() {
                     return Err("error: choose one output mode".into());
                 }
-                mode =
-                    Some(if arg == "--check" {
-                        Mode::Check
-                    } else {
-                        match args.next().as_deref().and_then(OsStr::to_str) {
-                            Some("tokens") => Mode::Tokens,
-                            Some("outline") => Mode::Outline,
-                            Some("layout") => Mode::Layout,
-                            Some("ir") => Mode::Ir,
-                            Some("asm") => Mode::Asm,
-                            Some("exe") => Mode::Exe,
-                            _ => return Err(
-                                "error: --emit expects tokens, outline, layout, ir, asm, or exe"
-                                    .into(),
-                            ),
-                        }
-                    });
+                mode = Some(if arg == "--check" {
+                    Mode::Check
+                } else {
+                    match args.next().as_deref().and_then(OsStr::to_str) {
+                        Some("tokens") => Mode::Tokens,
+                        Some("outline") => Mode::Outline,
+                        Some("ast") => Mode::Ast,
+                        Some("layout") => Mode::Layout,
+                        Some("ir") => Mode::Ir,
+                        Some("asm") => Mode::Asm,
+                        Some("exe") => Mode::Exe,
+                        _ => return Err(
+                            "error: --emit expects tokens, outline, ast, layout, ir, asm, or exe"
+                                .into(),
+                        ),
+                    }
+                });
             }
             Some("-o") => {
                 if output.is_some() {
@@ -117,6 +118,7 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         Mode::Outline => rakitc::outline_file(&input)?,
+        Mode::Ast => rakitc::ast_file(&input)?,
         Mode::Ir => rakitc::compile_file(&input)?.ir(),
         Mode::Layout => rakitc::compile_file(&input)?.layout(),
         Mode::Asm | Mode::Exe => rakitc::compile_file(&input)?.assembly(),

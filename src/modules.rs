@@ -5,7 +5,7 @@ mod resolve;
 use crate::ast::{Module, Name};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::lexer::{self, Kind, Token};
-use crate::{parser, Program};
+use crate::{parser, tree, Program};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -96,40 +96,18 @@ fn load_file(path: &Path) -> std::result::Result<Loader, String> {
 }
 
 pub fn outline(path: &Path) -> std::result::Result<String, String> {
-    use std::fmt::Write;
     let loader = load_file(path)?;
-    // The entry file always starts at byte zero. Imported declarations have
-    // larger offsets even when their modules were parsed before the entry.
-    let end = loader.sources.0[0].text.len();
-    let mut entries = Vec::new();
-    let module = &loader.program;
-    for item in &module.constants {
-        entries.push((&item.name, item.public, "const"));
-    }
-    for item in &module.structs {
-        let kind = if item.packed {
-            "packed struct"
-        } else {
-            "struct"
-        };
-        entries.push((&item.name, item.public, kind));
-    }
-    for item in &module.functions {
-        entries.push((&item.name, item.public, "fn"));
-    }
-    entries.retain(|(name, _, _)| name.span.start < end);
-    entries.sort_unstable_by_key(|(name, _, _)| name.span.start);
-    let mut output = String::new();
-    for (name, public, kind) in entries {
-        let visibility = if public { "pub " } else { "" };
-        writeln!(
-            output,
-            "{}..{} {visibility}{kind} {}",
-            name.span.start, name.span.end, name.text
-        )
-        .expect("writing to a string cannot fail");
-    }
-    Ok(output)
+    Ok(tree::outline(
+        &loader.program,
+        loader.sources.0[0].text.len(),
+    ))
+}
+
+pub fn ast(path: &Path) -> std::result::Result<String, String> {
+    let loader = load_file(path)?;
+    let source = &loader.sources.0[0].text;
+    let tokens = lexer::lex(source).map_err(|error| loader.sources.render(error))?;
+    Ok(tree::render(&loader.program, source.len(), &tokens))
 }
 
 impl Loader {

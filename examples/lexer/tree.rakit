@@ -1,0 +1,52 @@
+// Every syntax node is anchored to a distinct token. Its index is both a
+// stable node ID and the first token of its label. The extra slot holds the
+// module root. Children form a list in source order, with -1 for a missing link.
+pub const MODULE: i32 = 8192
+
+pub struct Node {
+    kind: u8,
+    end: i32,
+    first: i32,
+    last: i32,
+    next: i32,
+}
+
+pub const HEADER: u8 = 1
+pub const MEMBER: u8 = 2
+pub const BLOCK: u8 = 3
+pub const THEN: u8 = 4
+pub const ASSIGN: u8 = 5
+pub const LITERAL: u8 = 6
+pub const NAME: u8 = 7
+pub const FIELD: u8 = 8
+pub const CALL: u8 = 9
+pub const STRUCT: u8 = 10
+pub const INIT: u8 = 11
+pub const ARRAY: u8 = 12
+pub const REPEAT: u8 = 13
+pub const INDEX: u8 = 14
+pub const SLICE: u8 = 15
+pub const SLICE_FROM: u8 = 16
+pub const SLICE_TO: u8 = 17
+pub const SLICE_BOTH: u8 = 18
+pub const CAST: u8 = 19
+pub const UNARY: u8 = 20
+pub const BINARY: u8 = 21
+
+// end is exclusive. An operator, name or keyword usually spans one token.
+pub fn start(nodes: &mut [Node; 8193], id: i32, kind: u8, end: i32) -> i32 {
+    nodes[id].kind = kind
+    nodes[id].end = end
+    return id
+}
+
+pub fn append(nodes: &mut [Node; 8193], parent: i32, child: i32) -> i32 {
+    let tail = nodes[parent].last
+    if tail < 0 {
+        nodes[parent].first = child
+    } else {
+        nodes[tail].next = child
+    }
+    nodes[parent].last = child
+    return child
+}

@@ -149,7 +149,7 @@ impl Scope<'_> {
                 self.block(body)?;
             }
             StmtKind::Block(body) => self.block(body)?,
-            StmtKind::Assign(target, value) => {
+            StmtKind::Assign(target, value) | StmtKind::Update(target, _, value) => {
                 self.expression(target)?;
                 self.expression(value)?;
             }

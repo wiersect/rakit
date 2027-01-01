@@ -4,7 +4,7 @@ mod common;
 pub mod native;
 
 use common::TempDir;
-use rakitc::{outline_file, token_listing};
+use rakitc::{ast_file, outline_file, token_listing};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -60,31 +60,33 @@ impl Example {
     }
 }
 
-fn compare_tree(scanner: &Example, parser: &Example, root: &Path) {
+fn compare_tree(scanner: &Example, outline: &Example, ast: &Example, root: &Path) {
     for entry in fs::read_dir(root).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            compare_tree(scanner, parser, &path);
+            compare_tree(scanner, outline, ast, &path);
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rakit") {
             let source = fs::read_to_string(&path).unwrap();
             let name = path.to_string_lossy();
             scanner.compare(&name, &source);
-            parser.expect(&name, &source, &outline_file(&path).unwrap());
+            outline.expect(&name, &source, &outline_file(&path).unwrap());
+            ast.expect(&name, &source, &ast_file(&path).unwrap());
         }
     }
 }
 
 #[test]
-fn scan_and_parse_all_examples_including_both_tools_and_standard_modules() {
+fn scan_and_parse_all_examples_including_the_tools_and_standard_modules() {
     if !native::can_run_native() {
         return;
     }
     let scanner = Example::build("examples/lexer/main.rakit");
-    let parser = Example::build("examples/lexer/outline.rakit");
-    compare_tree(&scanner, &parser, Path::new("examples"));
-    compare_tree(&scanner, &parser, Path::new("std"));
+    let outline = Example::build("examples/lexer/outline.rakit");
+    let ast = Example::build("examples/lexer/ast.rakit");
+    compare_tree(&scanner, &outline, &ast, Path::new("examples"));
+    compare_tree(&scanner, &outline, &ast, Path::new("std"));
 }
 
 #[test]
@@ -99,6 +101,7 @@ fn match_each_token_kind_and_lexical_error_offset() {
         "true false bool i8 u8 i16 u16 i32 u32 i64 u64 defer2 packed _i8 IF _ a_42",
         "0X09abcDEF 0x1..0X02 -42 00 18446744073709551616000000",
         "< > = ! + - * / % ( ) { } : , . ; [ ] & | ^ ~ << >> .. -> != == <= >= && || &&& |||",
+        "+= -= *= /= %= &= |= ^= <<= >>= &&= ||= <<== /= // +=\n >> = << <",
         ". ... ->> =!= <<== ...== // comment\r\n \x0c\t/ // no final newline",
         r#""" "a//b" "escaped \" \\ \n \t \r \0" "水🌊" true"#,
         "\"\0\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{10000}\u{10ffff}\" + x",
@@ -193,6 +196,8 @@ fn parse_standalone_modules_and_reject_malformed_bodies_before_printing() {
     "#;
     fs::write(&path, source).unwrap();
     parser.expect("mixed declarations", source, &outline_file(&path).unwrap());
+    let ast = Example::build("examples/lexer/ast.rakit");
+    ast.expect("mixed declarations", source, &ast_file(&path).unwrap());
 
     for (src, offset) in [
         ("pub const A: bool = true\nfn f() -> i32 { let x = }", 49),
@@ -210,6 +215,11 @@ fn parse_standalone_modules_and_reject_malformed_bodies_before_printing() {
     ] {
         fs::write(&path, src).unwrap();
         assert!(outline_file(&path).is_err(), "{src}");
+        ast.reject(
+            src.as_bytes(),
+            1,
+            &format!("Syntax error at byte {offset}\n"),
+        );
         parser.reject(
             src.as_bytes(),
             1,
@@ -228,6 +238,7 @@ fn enforce_both_expression_and_control_flow_depth_limits() {
     }
     let parser = Example::build("examples/lexer/outline.rakit");
     let path = parser.dir.0.join("deep.rakit");
+    let ast = Example::build("examples/lexer/ast.rakit");
     for n in [64, 65] {
         for body in [
             format!("return {}true", "!".repeat(n - 1)),
@@ -239,6 +250,7 @@ fn enforce_both_expression_and_control_flow_depth_limits() {
             fs::write(&path, &src).unwrap();
             if n == 64 {
                 parser.expect("at limit", &src, &outline_file(&path).unwrap());
+                ast.expect("at limit", &src, &ast_file(&path).unwrap());
             } else {
                 assert!(outline_file(&path).is_err());
                 let output = parser.run(src.as_bytes());
@@ -250,4 +262,56 @@ fn enforce_both_expression_and_control_flow_depth_limits() {
             }
         }
     }
+}
+
+#[test]
+fn retained_tree_matches_grouping_updates_slices_and_raw_spellings() {
+    if !native::can_run_native() {
+        return;
+    }
+    let ast = Example::build("examples/lexer/ast.rakit");
+    let path = ast.dir.0.join("module.rakit");
+    for src in [
+        "",
+        "import std.math",
+        "fn f(x: &mut [u32; 002]) -> u32 {
+            var a = [(1); 002]
+            let p = &mut a[0]
+            *p += x[1] << 2
+            x[0] -= 1 x[0] *= 2 x[0] /= 2 x[0] %= 3 x[0] &= 4
+            x[0] |= 0Xff x[0] ^= 5 x[0] <<= 6 x[0] >>= 7
+            return add.wrap((*p + 3) * 4, x[0])
+        }",
+        r#"import std.io as out
+           pub fn f (xs : & mut [u8],) -> bool {
+               defer out.println("α\n\"")
+               accept(&xs[..], &xs[1..], &xs[..2], &xs[1..2])
+               while true { if done {break} else if flag { continue } else {} }
+               { xs[0] = (1 + 2 * 3) as u8 }
+               return ok || !done && (a < b) == false
+           }"#,
+        "pub packed struct Record { flag: u8, n: i32 }
+         const SIZE: i32 = size_of(Record)
+         fn value() -> i32 {
+             let x = Record { n: -2, flag: 0x7F }
+             return x.n + offset_of(Record, n)
+         }",
+    ] {
+        fs::write(&path, src).unwrap();
+        ast.expect("tree", src, &ast_file(&path).unwrap());
+    }
+    // The last token itself can anchor a leaf. It must not collide with
+    // the extra module slot. Wide sibling lists should not need recursion.
+    let full = format!(
+        "fn f() -> i32 {{ {} }} const N: i32 = 7",
+        "break ".repeat(8178)
+    );
+    assert_eq!(token_listing(&full).unwrap().lines().count(), 8192);
+    fs::write(&path, &full).unwrap();
+    ast.expect("full table", &full, &ast_file(&path).unwrap());
+    ast.reject(
+        format!("{full};").as_bytes(),
+        2,
+        "Input exceeds 8192 tokens\n",
+    );
 }

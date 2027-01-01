@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.9** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.10** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,14 +46,78 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.9
+## What's new in 0.0.10
 
-Rakit now supports short-circuit `&&` and `||`, along with `else if`.
-The [parser written in Rakit](examples/lexer/syntax.rakit) uses these
-operators to read declarations, statements and expressions. You can run
-it on its own source and compare its output with the Rust compiler.
+Rakit now supports ten compound assignment operators. You can also
+inspect the abstract syntax tree (AST) of a source file, including its
+function bodies. The [parser written in Rakit](examples/lexer/syntax.rakit)
+stores this tree and uses it for both the outline and the AST listing.
 
-### Inspect a module
+### Count bytes in a stream
+
+The [frequency counter](examples/freq.rakit) reads a stream in 4 KiB
+chunks. For each input byte it increments one of 256 counters with
+`counts[buffer[i] as u32] += 1`. The first column shows the hexadecimal
+byte value and the second shows the decimal count.
+
+```sh
+./bin/rakitc examples/freq.rakit -o freq
+printf 'abracadabra' | ./freq
+```
+
+```text
+61 5
+62 2
+63 1
+64 1
+72 2
+```
+
+For example, the byte `61` represents the letter `a`, which appears
+five times. Run `./freq < examples/hello.rakit` to count the bytes in
+a file. The tool also accepts binary data.
+
+The arithmetic operators `+=`, `-=`, `*=`, `/=` and `%=` work on writable
+integers, as do `&=`, `|=`, `^=`, `<<=` and `>>=`. Rakit computes the
+destination once and saves its value before evaluating the right operand.
+The ordinary overflow, division and shift checks apply. See
+[compound assignment](docs/language-v0.1.md#compound-assignment) for details.
+
+### Inspect the syntax tree
+
+```sh
+./bin/rakitc --emit ast examples/hello.rakit
+```
+
+```text
+fn main() -> i32
+  call io.println
+    text "Hello, Rakit!"
+  return
+    integer 0
+```
+
+Indentation shows the parent of each expression. The string is an
+argument to `io.println`, while the integer belongs to `return`.
+Try `--emit ast examples/freq.rakit` and look for `assign +=` to see
+how the parser groups the two index operations.
+
+To compare both implementations, build the [Rakit AST tool](examples/lexer/ast.rakit)
+and run it on the parser's own source. An empty diff means the listings match.
+
+```sh
+./bin/rakitc examples/lexer/ast.rakit -o ast
+demo=$(mktemp -d)
+./bin/rakitc --emit ast examples/lexer/syntax.rakit -o "$demo/rust.txt"
+./ast < examples/lexer/syntax.rakit > "$demo/rakit.txt"
+diff -u "$demo/rust.txt" "$demo/rakit.txt"
+```
+
+The standalone tool reads a single file up to 65,536 bytes and 8,192 tokens.
+The Rust compiler resolves imports before printing its tree. Both views show
+only the entry file. Use `--check` to check types and borrows.
+
+## Inspect a module
 
 Use `--emit outline` to find the constants, structs and functions in a
 file, even if it has no `main`. Try the [sensor module](examples/telemetry/sensors/scale.rakit).
@@ -93,6 +157,7 @@ still uses its Rust parser.
 
 ### Guard an indexed read
 
+Short-circuit `&&` and `||` let you check a bound before using an index.
 This program prints `missing`, `CRLF` and `CR` on separate lines.
 When an index is negative, `||` skips the second comparison. When the
 index points to the final byte, `&&` skips the read of the next byte.
@@ -586,6 +651,8 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [freq.rakit](examples/freq.rakit) | Count byte frequencies with indexed compound assignment | 0 |
+| [lexer/ast.rakit](examples/lexer/ast.rakit) | Parse a file and walk the retained syntax tree | 0 on success, 1 for invalid input, 2 for capacity limits |
 | [lexer/outline.rakit](examples/lexer/outline.rakit) | Parse a single file and list declarations in source order | 0 on success, 1 for invalid syntax or input, 2 for capacity limits |
 | [lexer/main.rakit](examples/lexer/main.rakit) | Scan UTF-8 input and list tokens with byte ranges | 0 on success, 1 for invalid source, 2 for capacity limits |
 | [copy.rakit](examples/copy.rakit) | Copy a file into a new destination with a 16 KiB buffer | 0 on success, 1 on I/O failure, 2 for invalid arguments |
@@ -616,6 +683,7 @@ rakitc [OPTIONS] <FILE.rakit>
 | `--check` | Validate types, control flow, moves and borrows without writing a file |
 | `--emit tokens` | List byte ranges, kinds and spelling for the entry file without parsing or loading imports |
 | `--emit outline` | Parse the file and its imports, then list declarations from the entry file in source order |
+| `--emit ast` | Print the entry file's syntax tree after parsing and import resolution |
 | `--emit layout` | Print struct sizes, alignment and byte offsets in declaration order |
 | `--emit ir` | Print the typed intermediate representation |
 | `--emit asm` | Print NASM assembly |
@@ -657,7 +725,7 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.9 supports multi-file programs with integer and boolean values,
+Version 0.0.10 supports multi-file programs with integer and boolean values,
 compile-time constants, mutable locals, fixed arrays of scalars or structs, scoped
 references, borrowed slices, functions, recursion, branches, loops,
 deferred calls, command-line arguments, standard streams and file I/O.

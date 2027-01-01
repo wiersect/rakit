@@ -1,0 +1,83 @@
+import scan
+import tags as t
+import tree
+
+fn needs_space(previous: u8, current: u8) -> bool {
+    if previous == t.LPAREN || previous == t.LBRACKET || previous == t.DOT || previous == t.AMP {
+        return false
+    }
+    if current == t.LPAREN || current == t.RPAREN || current == t.RBRACKET { return false }
+    return current != t.COLON && current != t.COMMA && current != t.SEMI && current != t.DOT
+}
+
+// Keep literal spellings and aliases, dropping comments and normalizing
+// whitespace in type annotations and parameter lists.
+fn label(src: &[u8], tokens: &[scan.Token; 8192], id: i32, node: &tree.Node) -> i32 {
+    let kind = node.kind
+    if kind == tree.BLOCK { return io.write("block") }
+    if kind == tree.THEN { return io.write("then") }
+    if kind == tree.ARRAY { return io.write("array") }
+    if kind == tree.REPEAT { return io.write("repeat") }
+    if kind == tree.INDEX { return io.write("index") }
+    if kind == tree.SLICE { return io.write("slice ..") }
+    if kind == tree.SLICE_FROM { return io.write("slice lo..") }
+    if kind == tree.SLICE_TO { return io.write("slice ..hi") }
+    if kind == tree.SLICE_BOTH { return io.write("slice lo..hi") }
+
+    if kind == tree.LITERAL {
+        if tokens[id].kind == scan.INTEGER {
+            io.write("integer ")
+        } else if tokens[id].kind == scan.TEXT {
+            io.write("text ")
+        } else {
+            io.write("bool ")
+        }
+    } else if kind == tree.MEMBER || kind == tree.FIELD {
+        io.write("field ")
+    } else if kind == tree.NAME {
+        io.write("name ")
+    } else if kind == tree.CALL {
+        io.write("call ")
+    } else if kind == tree.STRUCT {
+        io.write("struct ")
+    } else if kind == tree.INIT {
+        io.write("init ")
+    } else if kind == tree.ASSIGN {
+        io.write("assign ")
+    } else if kind == tree.CAST {
+        io.write("cast ")
+    } else if kind == tree.UNARY {
+        io.write("unary ")
+    } else if kind == tree.BINARY {
+        io.write("binary ")
+    }
+
+    var i = id
+    while i < node.end {
+        if i > id && needs_space(src[tokens[i - 1].start], src[tokens[i].start]) {
+            io.write(" ")
+        }
+        io.write(&src[tokens[i].start..tokens[i].end])
+        i += 1
+    }
+    return 0
+}
+
+// Walk siblings in a loop. Only a nested child requires another frame.
+pub fn children(src: &[u8], tokens: &[scan.Token; 8192], nodes: &[tree.Node; 8193], parent: i32, depth: i32) -> i32 {
+    var id = nodes[parent].first
+    while id >= 0 {
+        var i = 0
+        while i < depth {
+            io.write("  ")
+            i += 1
+        }
+        label(src, tokens, id, &nodes[id])
+        io.write("\n")
+        if nodes[id].first >= 0 {
+            children(src, tokens, nodes, id, depth + 1)
+        }
+        id = nodes[id].next
+    }
+    return 0
+}

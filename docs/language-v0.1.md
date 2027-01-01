@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.9** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.10** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -22,6 +22,11 @@ modifier before `struct` and remains available as a name elsewhere.
 A decimal integer uses one or more digits. A hexadecimal integer starts
 with `0x` or `0X` followed by one or more hexadecimal digits. Both forms
 forbid separators and type suffixes. The sign is a separate operator.
+
+The lexer takes the longest matching operator at each position. For
+example, `x<<=2` contains one `<<=` token. Whitespace between symbols
+splits the token, so `x << = 2` is invalid. A pair of adjacent slashes
+starts a comment, while `/=` assigns a quotient.
 
 ### Grammar
 
@@ -50,11 +55,13 @@ block       = "{", { statement }, "}" ;
 statement   = simple, [ ";" ] | block | "while", expression, block | conditional ;
 conditional = "if", expression, block, [ "else", ( block | conditional ) ] ;
 simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
-            | target, "=", expression | [ "defer" ], invocation
+            | target, assignment, expression | [ "defer" ], invocation
             | "return", expression | "break" | "continue" ;
 invocation  = call | output, ".", "println", "(", expression, ")" ;
 output      = "io" | name ;
 target      = "*", name | name, [ "[", expression, "]" ], [ ".", name ] ;
+assignment  = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
+            | "<<=" | ">>=" ;
 call        = qualified, "(", [ arguments ], ")" ;
 expression  = logical_and, { "||", logical_and } ;
 logical_and = equality, { "&&", equality } ;
@@ -82,8 +89,11 @@ layout      = ( "size_of" | "align_of" ), "(", qualified, [ "," ], ")"
             | "offset_of", "(", qualified, ",", name, [ "," ], ")" ;
 ```
 
-Semicolons are optional after simple statements. The token sequence
-`* name =` following an expression starts a dereference assignment.
+Semicolons are optional after simple statements. When an expression is
+followed by `*`, a name and an assignment operator, those three tokens
+start a new statement. For example, `let n = 2 *p += n` binds `n` to
+`2` and then adds `n` to the value at `p`. In `2 * p == 4`, the `*`
+still denotes multiplication.
 Use a semicolon before a parenthesized statement to separate it from a
 possible call. A struct literal begins with `Name { field:`, so the
 braces in `if flag { work() }` delimit a block.
@@ -240,6 +250,62 @@ Scalars copy on read. Assignment preserves the target type. Every call
 owns its stack frame. The compiler places fixed-size arrays and structs
 directly in that frame.
 
+### Compound assignment
+
+Use `+=`, `-=`, `*=`, `/=` and `%=` for arithmetic, `&=`, `|=` and
+`^=` for bitwise operations, and `<<=` and `>>=` for shifts. Each update
+is a statement. Assignments cannot be chained or used as expressions.
+
+The target must be a writable integer. It can be a `var` binding, a
+dereference such as `*p`, an array or slice element, or a field such as
+`item.count` or `items[i].count`. The same rules apply to packed fields.
+An exclusive reference permits updates through the reference. The usual
+[borrowing rules](#ownership-and-borrowing) prevent updates through a
+shared reference or direct writes to a borrowed owner. Booleans, whole
+arrays and whole structs cannot be updated with a compound operator.
+
+The target supplies the expected type for the right operand, including
+a shift count. For example, if `x` is a `u8`, then `x += 2` uses a `u8`
+literal. A typed `i32` operand requires an explicit cast to `u8`.
+
+An update such as `items[next()].count += amount(&mut items[0])` on a
+nonempty array of records takes three steps.
+
+1. Call `next()` once, check the index and locate the field. An invalid
+   index traps before `amount` runs.
+2. Save the field's current value, then evaluate the right operand once.
+3. Add the saved value and the returned amount, then write the result
+   to the original field. If `next()` returned zero and `amount` changed
+   that same field, the addition still uses the saved value.
+
+Each update follows the [ordinary operator rules](#operators-and-failure-behavior)
+for overflow, division by zero and shift counts. A trap prevents the
+final store.
+
+This program adds a delivery to stock, removes sold items and packs
+the rest into boxes of twelve.
+
+```rakit
+fn pack(stock: &mut u32) -> u32 {
+    let boxes = *stock / 12
+    *stock %= 12
+    return boxes
+}
+
+fn main() -> i32 {
+    var stock: u32 = 30
+    stock += 20
+    stock -= 8
+    let boxes = pack(&mut stock)
+    io.println(boxes)
+    io.println(stock)
+    return 0
+}
+```
+
+Of the 42 items, 36 fill three boxes. The program prints `3` and `6` on
+separate lines for the full boxes and the remaining loose items.
+
 ### Literal typing
 
 An annotation, assignment target, field, parameter or return type can
@@ -287,7 +353,8 @@ For a named array or array reference, `values.len` is an `i32` constant.
 An index must have type `i32` or `u32`. The compiler rejects a literal
 index outside `0` through `N - 1`, including a negative literal. Other
 indices undergo a runtime check before reading, writing or borrowing.
-For `values[i] = expr`, the target index is checked before `expr` executes.
+For both `values[i] = expr` and [compound assignment](#compound-assignment),
+the target index is checked before `expr` executes.
 
 ### Arrays of structs
 
@@ -303,7 +370,7 @@ when their layouts match.
 packed struct Entry { tag: u8, count: u32 }
 
 fn update(items: &mut [Entry]) -> i32 {
-    items[0].count = items[0].count + 1
+    items[0].count += 1
     return 0
 }
 
@@ -382,7 +449,7 @@ packed struct Compact { tag: u8, count: u32 }
 
 fn main() -> i32 {
     var h = Compact { count: 10, tag: 0x80 }
-    h.tag = h.tag | 0x01
+    h.tag |= 0x01
     io.println(h.tag)
     io.println(size_of(Header))
     io.println(align_of(Compact))
@@ -413,7 +480,7 @@ fn main() -> i32 {
     var data = input
     {
         let p: &mut i32 = &mut data[1]
-        *p = *p + 2
+        *p += 2
     }
     io.println(data[1])
     return 0
@@ -673,7 +740,7 @@ convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.9.
+**Draft only.** These features remain outside compiler 0.0.10.
 
 Dynamic allocation would require an explicit allocator, a fallible result and
 destruction rules for every path out of a scope.

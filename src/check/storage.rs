@@ -1,6 +1,6 @@
 //! Rules for owned stack slots, array moves and lexically scoped references.
 use super::{Binding, Checker, Loan, Result};
-use crate::ast::{Expr, ExprKind, Name, Type};
+use crate::ast::{Binary, Expr, ExprKind, Name, Type};
 use crate::builtins::BYTES;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Inst, Slot};
@@ -239,8 +239,14 @@ impl<'a> Checker<'a> {
         Ok(dst)
     }
 
-    pub(super) fn assign(&mut self, target: &Expr, value: &'a Expr) -> Result<()> {
-        let ptr = match &target.kind {
+    pub(super) fn assign(
+        &mut self,
+        target: &Expr,
+        update: Option<Binary>,
+        value: &'a Expr,
+    ) -> Result<()> {
+        // Compute the destination once, including any calls in the index.
+        let dst = match &target.kind {
             ExprKind::Var(_) => {
                 let (name, binding) = self.place(target)?;
                 if !binding.mutable {
@@ -257,25 +263,51 @@ impl<'a> Checker<'a> {
                         "assign to an individual array element or struct field",
                     ));
                 }
-                let src = self.expr(value, Some(ty))?;
-                self.ir.body.push(Inst::Copy(binding.slot, src));
-                return Ok(());
+                binding.slot
             }
             ExprKind::Field(base, field) => self.field_address(base, field, true)?.0,
             ExprKind::Index(base, index) => self.index_address(base, index, true)?.0,
             ExprKind::Deref(ptr) => self.deref(ptr, true)?,
             _ => return Err(Diagnostic::new(target.span, "invalid assignment target")),
         };
-        if let Type::StructRef(id, true) = self.ir.slots[ptr] {
-            let src = self.struct_value(value, id)?;
-            self.ir.body.push(Inst::StoreStruct(ptr, src));
-            return Ok(());
-        }
-        let Type::Ref(s, true) = self.ir.slots[ptr] else {
-            unreachable!()
+        let destination = self.ir.slots[dst];
+        let ty = match destination {
+            Type::StructRef(id, true) if update.is_none() => {
+                let src = self.struct_value(value, id)?;
+                self.ir.body.push(Inst::StoreStruct(dst, src));
+                return Ok(());
+            }
+            Type::Ref(s, true) => s.into(),
+            ty => ty,
         };
-        let src = self.expr(value, Some(s.into()))?;
-        self.ir.body.push(Inst::Store(ptr, src));
+        let src = if let Some(op) = update {
+            if !ty.integer() {
+                return Err(Diagnostic::new(
+                    target.span,
+                    "compound assignment requires an integer target",
+                ));
+            }
+            // A call in the right operand may mutate the same storage.
+            // Capture the old value before evaluating that operand.
+            let old = if destination.is_ref() {
+                self.load(dst)
+            } else {
+                let snapshot = self.slot(ty);
+                self.ir.body.push(Inst::Copy(snapshot, dst));
+                snapshot
+            };
+            let rhs = self.expr(value, Some(ty))?;
+            let result = self.slot(ty);
+            self.ir.body.push(Inst::Binary(result, op, old, rhs));
+            result
+        } else {
+            self.expr(value, Some(ty))?
+        };
+        self.ir.body.push(if destination.is_ref() {
+            Inst::Store(dst, src)
+        } else {
+            Inst::Copy(dst, src)
+        });
         Ok(())
     }
 

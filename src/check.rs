@@ -226,7 +226,8 @@ impl<'a> Checker<'a> {
                     let mutable = matches!(stmt.kind, StmtKind::Var(..));
                     self.declare(name, *annotation, expr, mutable)?;
                 }
-                StmtKind::Assign(target, value) => self.assign(target, value)?,
+                StmtKind::Assign(target, value) => self.assign(target, None, value)?,
+                StmtKind::Update(target, op, value) => self.assign(target, Some(*op), value)?,
                 StmtKind::Call(_) | StmtKind::PrintText(_) | StmtKind::PrintValue(_) => {
                     self.call_statement(&stmt.kind, false)?;
                 }

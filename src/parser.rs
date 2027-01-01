@@ -470,14 +470,19 @@ impl<'s> Parser<'s, '_> {
                 "expected a function call after `defer`",
             ));
         }
-        if self.take("=") {
+        if let Some(op) = assignment(self.current().text) {
+            self.pos += 1;
             if !matches!(
                 target.kind,
                 ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Deref(_) | ExprKind::Field(..)
             ) {
                 return Err(Diagnostic::new(target.span, "invalid assignment target"));
             }
-            Ok(StmtKind::Assign(target, self.expression()?))
+            let value = self.expression()?;
+            Ok(match op {
+                Assignment::Set => StmtKind::Assign(target, value),
+                Assignment::Update(op) => StmtKind::Update(target, op, value),
+            })
         } else if matches!(target.kind, ExprKind::Call(_, _)) {
             Ok(StmtKind::Call(target))
         } else {
@@ -543,11 +548,11 @@ impl<'s> Parser<'s, '_> {
             kind = ExprKind::Cast(Box::new(value), ty);
         }
         while let Some((op, prec)) = infix(self.current().text) {
-            // A semicolon-free binding may be followed by `*p = value`.
+            // A semicolon-free binding may be followed by `*p += value`.
             // A lone `*` or `* p ==` still belongs to this expression.
             let next_assignment = matches!(op, Infix::Eager(Binary::Mul))
                 && self.tokens[self.pos + 1].kind == Kind::Name
-                && self.tokens[self.pos + 2].text == "=";
+                && assignment(self.tokens[self.pos + 2].text).is_some();
             if prec < min_prec || next_assignment {
                 break;
             }
@@ -847,6 +852,30 @@ fn expression_limit(span: Span) -> Diagnostic {
         span,
         format!("expression nesting exceeds {MAX_DEPTH} levels"),
     )
+}
+
+enum Assignment {
+    Set,
+    Update(Binary),
+}
+
+fn assignment(text: &str) -> Option<Assignment> {
+    use Assignment::*;
+    use Binary::*;
+    Some(match text {
+        "=" => Set,
+        "+=" => Update(Add),
+        "-=" => Update(Sub),
+        "*=" => Update(Mul),
+        "/=" => Update(Div),
+        "%=" => Update(Rem),
+        "&=" => Update(BitAnd),
+        "|=" => Update(BitOr),
+        "^=" => Update(BitXor),
+        "<<=" => Update(Shl),
+        ">>=" => Update(Shr),
+        _ => return None,
+    })
 }
 
 enum Infix {
@@ -1687,6 +1716,55 @@ mod tests {
         assert!(matches!(rhs.kind, ExprKind::Binary(Binary::Mul, _, _)));
         assert!(matches!(inner[3].kind, StmtKind::Call(_)));
         assert!(matches!(body[2].kind, StmtKind::If(..)));
+    }
+
+    #[test]
+    fn compound_assignments_keep_one_target_and_a_complete_right_operand() {
+        use Binary::*;
+        for (symbol, expected) in [
+            ("+=", Add),
+            ("-=", Sub),
+            ("*=", Mul),
+            ("/=", Div),
+            ("%=", Rem),
+            ("&=", BitAnd),
+            ("|=", BitOr),
+            ("^=", BitXor),
+            ("<<=", Shl),
+            (">>=", Shr),
+        ] {
+            let source =
+                format!("fn f() -> i32 {{ items[next()].n {symbol} x + 1 * y *p {symbol} 3 }}");
+            let module = parse(&source).unwrap();
+            let body = &module.functions[0].body;
+            assert_eq!(body.len(), 2);
+            let StmtKind::Update(place, op, rhs) = &body[0].kind else {
+                panic!("expected update with {symbol}")
+            };
+            assert_eq!(*op, expected);
+            assert_eq!(&source[place.span.start..place.span.end], "items[next()].n");
+            assert_eq!(&source[rhs.span.start..rhs.span.end], "x + 1 * y");
+            assert!(matches!(body[1].kind, StmtKind::Update(ref target, op, _)
+                if matches!(target.kind, ExprKind::Deref(_)) && op == expected));
+        }
+    }
+
+    #[test]
+    fn compound_assignments_require_a_place_and_stand_alone() {
+        for statement in [
+            "f() += 1",
+            "(x + 1) -= 2",
+            "xs[..] &= mask",
+            "x *= y += 2",
+            "let y = x %= 2",
+            "defer x |= 1",
+            "x &&= true",
+            "x + = 1",
+            "x <<= ",
+        ] {
+            let source = format!("fn f() -> i32 {{ {statement} }}");
+            assert!(parse(&source).is_err(), "{statement}");
+        }
     }
 
     #[test]

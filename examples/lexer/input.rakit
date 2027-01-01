@@ -7,9 +7,9 @@ pub fn write_offset(value: i32, diagnostic: bool) -> i32 {
     var pos = digits.len
     var n = value
     while true {
-        pos = pos - 1
+        pos -= 1
         digits[pos] = (48 + n % 10) as u8
-        n = n / 10
+        n /= 10
         if n == 0 { break }
     }
     if diagnostic { return io.write_err(&digits[pos..]) }
@@ -22,7 +22,7 @@ pub fn read(buffer: &mut [u8]) -> i32 {
     while used < buffer.len {
         let n = io.read(&mut buffer[used..])
         if n == 0 { break }
-        used = used + n
+        used += n
     }
     if used == buffer.len {
         var extra: [u8; 1] = [0]

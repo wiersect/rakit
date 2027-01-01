@@ -238,6 +238,7 @@ pub enum StmtKind {
     While(Expr, Vec<Stmt>),
     Block(Vec<Stmt>),
     Assign(Expr, Expr),
+    Update(Expr, Binary, Expr),
     Call(Expr),
     Defer(Box<StmtKind>),
     PrintText(String),

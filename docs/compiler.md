@@ -1,12 +1,13 @@
-# Inside rakitc 0.0.9
+# Inside rakitc 0.0.10
 
 The Rust bootstrap compiler builds a Rakit entry file and its imports into
-one Linux x86-64 program. The [library](../src/lib.rs) exposes four entry points.
+one Linux x86-64 program. The [library](../src/lib.rs) exposes five entry points.
 
 | Entry point | Imports | Result |
 | --- | --- | --- |
 | `token_listing(&str)` | None | A text listing of tokens or a `Diagnostic` |
 | `outline_file(path)` | Standard and local modules | A source-ordered declaration listing or an error string |
+| `ast_file(path)` | Standard and local modules | An indented syntax tree for the entry file or an error string |
 | `compile(&str)` | Embedded standard modules | A checked `Program` or a `Diagnostic` |
 | `compile_file(path)` | Standard and local modules | A checked `Program` or an error string identifying the source file |
 
@@ -21,6 +22,7 @@ builds. Only native builds invoke external tools.
 | Module loading | [modules.rs](../src/modules.rs) | Read UTF-8 sources, track their byte ranges and visit dependencies |
 | Tokenization | [lexer.rs](../src/lexer.rs) | Recognize tokens and preserve byte ranges in UTF-8 input |
 | Parsing | [parser.rs](../src/parser.rs), [ast.rs](../src/ast.rs) | Build a syntax tree with source spans and operator precedence |
+| Syntax inspection | [tree.rs](../src/tree.rs) | Render an outline or walk the parsed entry file in source order |
 | Name resolution | [modules/resolve.rs](../src/modules/resolve.rs) | Check visibility and qualify names across modules |
 | Built-in functions | [builtins.rs](../src/builtins.rs) | Share exported names, signatures and IR instructions for process and I/O operations |
 | Struct layout | [layout.rs](../src/layout.rs) | Compute field offsets, size and alignment in bytes |
@@ -65,24 +67,64 @@ and function tables. Each line gives the byte range of the name, visibility
 when public, declaration kind and name. This mode stops before constant
 evaluation, type checking and IR generation, so no `main` is required.
 
-The [Rakit outline tool](../examples/lexer/outline.rakit) takes a single
-source file on standard input. It shares [input handling](../examples/lexer/input.rakit)
-and tokenization with the lexer example. The [tag classifier](../examples/lexer/tags.rakit)
-maps each token to a byte. Single-character symbols keep their ASCII codes.
-The [recursive descent parser](../examples/lexer/syntax.rakit) consumes
-this stream and saves the starting token index of each declaration.
-It checks function bodies, uses precedence climbing for expressions and
-limits both expression height and block nesting to 64 levels. The parser
-retains the current expression's form to distinguish calls from assignment
-targets. It discards each body after parsing and uses the saved indices to
-print an outline only after the whole file succeeds.
+The [Rakit outline tool](../examples/lexer/outline.rakit) reads one file
+from standard input. It walks the children of the module root to locate
+the declarations. The [AST tool](../examples/lexer/ast.rakit) walks the
+same tree down to individual expressions.
 
-The standalone tool checks the shape of imports without opening other
-files. It leaves name resolution, duplicate declarations, literal widths,
-call signatures and type rules to the bootstrap compiler. A successful
-outline alone does not establish that a program compiles. The
-[comparison tests](../tests/lexer_parity.rs) check both token listings
-and declaration outlines for every example and standard module.
+## Inspect a syntax tree
+
+Run `rakitc --emit ast examples/freq.rakit` to see how the parser groups
+operations. Each child is indented by two spaces under its parent. In
+`counts[buffer[i] as u32] += 1`, the target and the right operand are
+siblings. The cast belongs to the index expression.
+
+```text
+assign +=
+  index
+    name counts
+    cast u32
+      index
+        name buffer
+        name i
+  integer 1
+```
+
+The [Rust renderer](../src/tree.rs) takes the tree shape from the parsed
+module. It uses spans to recover original token spellings, including
+import aliases, hexadecimal literals and text escapes. It normalizes
+spacing in signatures and omits comments, imports and redundant parentheses.
+An `else if` appears as a nested `if`. A bare empty `else` has no child
+statements and is omitted. Like `--emit outline`, this mode stops before
+type checking. It works on library files without a `main` function.
+
+### How the Rakit parser stores nodes
+
+The [standalone frontend](../examples/lexer/frontend.rakit) shares
+[input handling](../examples/lexer/input.rakit) and tokenization with
+the lexer. The [tag classifier](../examples/lexer/tags.rakit) assigns
+one byte to each token. The [parser](../examples/lexer/syntax.rakit)
+uses recursive descent for statements and precedence climbing for
+expressions. It bounds expression height and block nesting at 64 levels.
+
+Each [node](../examples/lexer/tree.rakit) uses one distinct token index
+as its ID. A binary node uses the operator token. A declaration uses
+the first token of its header. Its `end` field points just past the label
+tokens. The links `first`, `last` and `next` connect children and siblings,
+with −1 for a missing link. Keeping the last child lets the parser append
+a sibling in constant time. A node occupies 20 bytes on x86-64, including
+padding. The table has 8,192 token slots and one extra module root.
+
+After a successful parse, the [renderer](../examples/lexer/render.rakit)
+visits each node before its children. It loops over siblings so the number
+of statements in a block does not increase the call depth. A syntax error
+produces a byte offset on standard error and no partial tree.
+
+Both Rakit tools check the shape of imports without opening other files.
+They leave name resolution, duplicate declarations, literal widths,
+call signatures and type rules to the bootstrap compiler. The
+[comparison tests](../tests/lexer_parity.rs) check token listings,
+declaration outlines and syntax trees for every example and standard module.
 
 ## Loading and resolving imports
 
@@ -318,6 +360,21 @@ A scalar `var` owns a separate slot. The IR uses `copy` to initialize it,
 assign to it and capture its current value on a read. In an expression
 such as `x + increment(&mut x)`, the left operand keeps the value of `x`
 from before the call.
+
+For a compound assignment the checker computes the target once, including
+any calls and bounds checks in its index. It saves the old value before
+evaluating the right operand. The ordinary binary instruction applies the
+target type's checks, then a single store or copy updates the destination.
+For example, `rakitc --emit ir examples/freq.rakit` shows the counter address
+in `%19`. The load and store both use that same address.
+
+```text
+%19: &mut u64 = index_checked %1, %18
+%20: u64 = load %19
+%21: u64 = const 1
+%22: u64 = Add %20, %21
+store %22 -> %19
+```
 
 IR labels are local to each function. An `if_false` instruction skips the
 true branch or exits a loop. The checker tracks the innermost loop's
@@ -743,7 +800,9 @@ values inside Rakit before reducing the outcome to a small exit code.
 | [Struct array tests](../tests/struct_arrays.rs) | Padded and packed strides, field borrows, moves, indexed replacement and frame limits |
 | [Logical expressions](../tests/logical.rs) | Operand order, side effects, skipped traps, constant checks and cleanup in conditional chains |
 | [Outline tests](../tests/outline.rs) | Source ordering, UTF-8 byte ranges, module boundaries and diagnostics without a native toolchain |
-| [Frontend comparison](../tests/lexer_parity.rs) | Match tokens and declarations in both implementations and exercise malformed input, nesting and capacity limits |
+| [Compound assignments](../tests/updates.rs) | Integer widths, target evaluation order, aliasing, bounds and arithmetic traps |
+| [Syntax trees](../tests/ast.rs) | Source order, precedence, aliases, typed bindings, nested expressions and failed output replacement |
+| [Frontend comparison](../tests/lexer_parity.rs) | Match tokens, declarations and tree listings in both implementations and exercise malformed input, nesting and capacity limits |
 | [Stream tests](../tests/streams.rs) | Binary data, partial reads, EOF, empty buffers and descriptor failures |
 | [Process tests](../tests/process.rs) | Byte literals, argument indexing, non-UTF-8 arguments and standard error |
 | [File tests](../tests/files.rs) | Binary file reads, path validation, descriptor errors and short reads |
@@ -755,12 +814,13 @@ values inside Rakit before reducing the outcome to a small exit code.
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.9 includes a
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.10 includes a
    standalone [lexer](../examples/lexer/scan.rakit) and
    [parser](../examples/lexer/syntax.rakit) written in Rakit. They can
-   scan and outline their own sources. The compiler uses the Rust versions.
-2. **Stage 1, planned.** Retain a syntax tree in the Rakit parser and
-   support larger inputs and multiple files. Implement name resolution,
+   build and traverse syntax trees for their own sources. The compiler
+   uses the Rust versions.
+2. **Stage 1, planned.** Support larger inputs and multiple files in the
+   Rakit frontend. Implement name resolution,
    type checking, IR generation and the backend in Rakit. Build that
    compiler with Stage 0 and run the same accepted and rejected programs
    through both compilers.

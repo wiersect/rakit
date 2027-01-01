@@ -1,4 +1,5 @@
 import tags as t
+import tree
 import std.math
 
 // Each parser consumes a prefix of the token stream. On failure, pos
@@ -6,14 +7,11 @@ import std.math
 pub struct Cursor {
     pos: i32,
     height: i32,
-    form: u8,
+    root: i32,
     limit: bool,
 }
 
 const MAX_DEPTH: i32 = 64
-const VALUE: u8 = 0
-const PLACE: u8 = 1
-const CALL: u8 = 2
 
 fn at(k: &[u8], i: i32) -> u8 {
     if i >= k.len { return t.END }
@@ -22,7 +20,7 @@ fn at(k: &[u8], i: i32) -> u8 {
 
 fn take(k: &[u8], p: &mut Cursor, want: u8) -> bool {
     if at(k, p.pos) != want { return false }
-    p.pos = p.pos + 1
+    p.pos += 1
     return true
 }
 
@@ -32,11 +30,11 @@ fn is_name(tag: u8) -> bool {
 
 fn name(k: &[u8], p: &mut Cursor) -> bool {
     if !is_name(at(k, p.pos)) { return false }
-    p.pos = p.pos + 1
+    p.pos += 1
     return true
 }
 
-pub fn imports(k: &[u8], p: &mut Cursor) -> bool {
+fn imports(k: &[u8], p: &mut Cursor) -> bool {
     while take(k, p, t.IMPORT) {
         if !name(k, p) { return false }
         while take(k, p, t.DOT) {
@@ -84,17 +82,30 @@ fn too_deep(p: &mut Cursor) -> bool {
     return false
 }
 
-// A call, array or struct literal has one level above its tallest child.
-fn list(k: &[u8], p: &mut Cursor, depth: i32, close: u8) -> bool {
+// The opening token already has a node ID. Keep that parent across
+// recursive calls, which leave their expression root in the cursor.
+fn list(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32, close: u8) -> bool {
+    let parent = p.root
     var height = 1
     var first = true
     if close == t.RBRACKET && at(k, p.pos) == close { return false }
     while !take(k, p, close) {
-        if close == t.RBRACE && !(name(k, p) && take(k, p, t.COLON)) { return false }
-        if !expression(k, p, depth + 1, 1) { return false }
+        var owner = parent
+        if close == t.RBRACE {
+            owner = p.pos
+            if !name(k, p) || !take(k, p, t.COLON) { return false }
+            tree.start(nodes, owner, tree.INIT, owner + 1)
+            tree.append(nodes, parent, owner)
+        }
+        if !expression(k, p, nodes, depth + 1, 1) { return false }
+        tree.append(nodes, owner, p.root)
         height = math.max(height, p.height + 1)
         if first && close == t.RBRACKET && take(k, p, t.SEMI) {
+            let count = p.pos
             if !take(k, p, t.LENGTH) || !take(k, p, close) { return false }
+            nodes[parent].kind = tree.REPEAT
+            tree.start(nodes, count, tree.LITERAL, count + 1)
+            tree.append(nodes, parent, count)
             break
         }
         first = false
@@ -102,182 +113,291 @@ fn list(k: &[u8], p: &mut Cursor, depth: i32, close: u8) -> bool {
         if !take(k, p, t.COMMA) { return false }
     }
     p.height = height
-    p.form = VALUE
-    if close == t.RPAREN { p.form = CALL }
+    p.root = parent
     return true
 }
 
-fn prefix(k: &[u8], p: &mut Cursor, depth: i32) -> bool {
-    let tag = at(k, p.pos)
+fn begins_literal(k: &[u8], i: i32) -> bool {
+    return at(k, i) == t.LBRACE && is_name(at(k, i + 1)) && at(k, i + 2) == t.COLON
+}
+
+fn prefix(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32) -> bool {
+    let start = p.pos
+    let tag = at(k, start)
     if tag == t.END { return false }
-    p.pos = p.pos + 1
+    p.pos += 1
     p.height = 1
-    p.form = VALUE
-    if tag == t.BOOL || tag == t.TEXT || tag == t.NUMBER || tag == t.LENGTH { return true }
-    if tag == t.LBRACKET { return list(k, p, depth, t.RBRACKET) }
+    if tag == t.BOOL || tag == t.TEXT || tag == t.NUMBER || tag == t.LENGTH {
+        p.root = tree.start(nodes, start, tree.LITERAL, p.pos)
+        return true
+    }
+    if tag == t.LBRACKET {
+        p.root = tree.start(nodes, start, tree.ARRAY, p.pos)
+        return list(k, p, nodes, depth, t.RBRACKET)
+    }
     if tag == t.LPAREN {
-        if !expression(k, p, depth + 1, 1) || !take(k, p, t.RPAREN) { return false }
-        p.height = p.height + 1
+        if !expression(k, p, nodes, depth + 1, 1) || !take(k, p, t.RPAREN) { return false }
+        p.height += 1
         return true
     }
     if tag == t.MINUS || tag == t.BANG || tag == t.TILDE || tag == t.STAR || tag == t.AMP {
         if tag == t.AMP { take(k, p, t.MUT) }
-        if !expression(k, p, depth + 1, 12) { return false }
-        p.height = p.height + 1
-        p.form = VALUE
-        if tag == t.STAR { p.form = PLACE }
+        tree.start(nodes, start, tree.UNARY, p.pos)
+        if !expression(k, p, nodes, depth + 1, 12) { return false }
+        tree.append(nodes, start, p.root)
+        p.height += 1
+        p.root = start
         return true
     }
     if !is_name(tag) {
-        p.pos = p.pos - 1
+        p.pos = start
         return false
     }
-    // A qualified call or literal may start with a module alias.
+    // Keep the alias with the name for qualified calls and constructors.
+    // A dot in a value expression becomes a field node until resolution.
     if at(k, p.pos) == t.DOT && is_name(at(k, p.pos + 1)) {
-        let next = at(k, p.pos + 2)
-        if next == t.LPAREN || next == t.LBRACE {
-            p.pos = p.pos + 2
+        if at(k, p.pos + 2) == t.LPAREN || begins_literal(k, p.pos + 2) {
+            p.pos += 2
         }
     }
-    if take(k, p, t.LPAREN) { return list(k, p, depth, t.RPAREN) }
-    // A field followed by a colon distinguishes a literal from a block.
-    if at(k, p.pos) == t.LBRACE && is_name(at(k, p.pos + 1)) && at(k, p.pos + 2) == t.COLON {
-        p.pos = p.pos + 1
-        return list(k, p, depth, t.RBRACE)
+    if take(k, p, t.LPAREN) {
+        p.root = tree.start(nodes, start, tree.CALL, p.pos - 1)
+        return list(k, p, nodes, depth, t.RPAREN)
     }
-    p.form = PLACE
+    if begins_literal(k, p.pos) {
+        p.root = tree.start(nodes, start, tree.STRUCT, p.pos)
+        p.pos += 1
+        return list(k, p, nodes, depth, t.RBRACE)
+    }
+    p.root = tree.start(nodes, start, tree.NAME, p.pos)
     return true
 }
 
-fn subscript(k: &[u8], p: &mut Cursor, depth: i32) -> bool {
+fn subscript(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32) -> bool {
+    let id = p.pos - 1
+    tree.start(nodes, id, tree.INDEX, p.pos)
+    tree.append(nodes, id, p.root)
     var height = p.height
-    var range = take(k, p, t.RANGE)
-    if !range {
-        if !expression(k, p, depth + 1, 1) { return false }
+    let low = at(k, p.pos) != t.RANGE
+    if low {
+        if !expression(k, p, nodes, depth + 1, 1) { return false }
         height = math.max(height, p.height)
-        range = take(k, p, t.RANGE)
+        tree.append(nodes, id, p.root)
     }
-    if range && at(k, p.pos) != t.RBRACKET {
-        if !expression(k, p, depth + 1, 1) { return false }
-        height = math.max(height, p.height)
+    if take(k, p, t.RANGE) {
+        nodes[id].kind = tree.SLICE
+        if low { nodes[id].kind = tree.SLICE_FROM }
+        if at(k, p.pos) != t.RBRACKET {
+            if !expression(k, p, nodes, depth + 1, 1) { return false }
+            height = math.max(height, p.height)
+            tree.append(nodes, id, p.root)
+            nodes[id].kind = tree.SLICE_TO
+            if low { nodes[id].kind = tree.SLICE_BOTH }
+        }
     }
     p.height = height + 1
-    p.form = PLACE
-    if range { p.form = VALUE }
+    p.root = id
     return take(k, p, t.RBRACKET)
 }
 
+fn assignment(tag: u8) -> bool {
+    return tag == t.EQUAL || tag == t.UPDATE
+}
+
 // Precedence climbing bounds both recursive descent and left-heavy chains.
-fn expression(k: &[u8], p: &mut Cursor, depth: i32, minimum: i32) -> bool {
+fn expression(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32, minimum: i32) -> bool {
     if depth >= MAX_DEPTH { return too_deep(p) }
-    if !prefix(k, p, depth) { return false }
+    if !prefix(k, p, nodes, depth) { return false }
     while true {
         if take(k, p, t.LBRACKET) {
-            if !subscript(k, p, depth) { return false }
+            if !subscript(k, p, nodes, depth) { return false }
         } else if take(k, p, t.DOT) {
+            let field = p.pos
             if !name(k, p) { return false }
-            p.height = p.height + 1
-            p.form = PLACE
+            tree.start(nodes, field, tree.FIELD, p.pos)
+            tree.append(nodes, field, p.root)
+            p.root = field
+            p.height += 1
         } else {
             break
         }
         if depth + p.height > MAX_DEPTH { return too_deep(p) }
     }
     while minimum <= 11 && take(k, p, t.AS) {
+        let dest = p.pos
         if !take(k, p, t.INTEGER_TYPE) { return false }
-        p.height = p.height + 1
-        p.form = VALUE
+        tree.start(nodes, dest, tree.CAST, p.pos)
+        tree.append(nodes, dest, p.root)
+        p.root = dest
+        p.height += 1
         if depth + p.height > MAX_DEPTH { return too_deep(p) }
     }
     while true {
-        let op = at(k, p.pos)
+        let id = p.pos
+        let op = at(k, id)
         let rank = precedence(op)
         if rank < minimum { break }
-        // In a semicolon-free program, "*ptr =" starts a new statement.
-        if op == t.STAR && is_name(at(k, p.pos + 1)) && at(k, p.pos + 2) == t.EQUAL { break }
-        p.pos = p.pos + 1
+        // A semicolon-free statement can be followed by *ptr += value.
+        if op == t.STAR && is_name(at(k, id + 1)) && assignment(at(k, id + 2)) { break }
+        p.pos += 1
         let left = p.height
-        if !expression(k, p, depth + 1, rank + 1) { return false }
+        tree.start(nodes, id, tree.BINARY, p.pos)
+        tree.append(nodes, id, p.root)
+        if !expression(k, p, nodes, depth + 1, rank + 1) { return false }
+        tree.append(nodes, id, p.root)
+        p.root = id
         p.height = math.max(left, p.height) + 1
-        p.form = VALUE
         if depth + p.height > MAX_DEPTH { return too_deep(p) }
     }
     return true
 }
 
-fn simple(k: &[u8], p: &mut Cursor) -> bool {
-    if take(k, p, t.BIND) {
-        if !name(k, p) { return false }
-        if take(k, p, t.COLON) && !type_name(k, p) { return false }
-        return take(k, p, t.EQUAL) && expression(k, p, 0, 1)
+fn simple(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], parent: i32) -> bool {
+    let start = p.pos
+    if take(k, p, t.BIND) || take(k, p, t.RETURN) {
+        if k[start] == t.BIND {
+            if !name(k, p) { return false }
+            if take(k, p, t.COLON) && !type_name(k, p) { return false }
+        }
+        tree.start(nodes, start, tree.HEADER, p.pos)
+        tree.append(nodes, parent, start)
+        if k[start] == t.BIND && !take(k, p, t.EQUAL) { return false }
+        if !expression(k, p, nodes, 0, 1) { return false }
+        tree.append(nodes, start, p.root)
+        return true
     }
-    if take(k, p, t.RETURN) { return expression(k, p, 0, 1) }
-    if take(k, p, t.LOOP_EXIT) { return true }
+    if take(k, p, t.LOOP_EXIT) {
+        tree.start(nodes, start, tree.HEADER, p.pos)
+        tree.append(nodes, parent, start)
+        return true
+    }
     let deferred = take(k, p, t.DEFER)
     let tag = at(k, p.pos)
     if !is_name(tag) && (deferred || (tag != t.STAR && tag != t.LPAREN)) { return false }
-    if !expression(k, p, 0, 1) { return false }
-    if p.form == CALL { return true }
-    return !deferred && p.form == PLACE && take(k, p, t.EQUAL) && expression(k, p, 0, 1)
+    if !expression(k, p, nodes, 0, 1) { return false }
+    let kind = nodes[p.root].kind
+    if kind == tree.CALL {
+        if deferred {
+            tree.start(nodes, start, tree.HEADER, start + 1)
+            tree.append(nodes, parent, start)
+            tree.append(nodes, start, p.root)
+        } else {
+            tree.append(nodes, parent, p.root)
+        }
+        return true
+    }
+    let deref = kind == tree.UNARY && k[p.root] == t.STAR
+    if deferred || !(kind == tree.NAME || kind == tree.FIELD || kind == tree.INDEX || deref) {
+        return false
+    }
+    let op = p.pos
+    if !assignment(at(k, op)) { return false }
+    p.pos += 1
+    tree.start(nodes, op, tree.ASSIGN, p.pos)
+    tree.append(nodes, parent, op)
+    tree.append(nodes, op, p.root)
+    if !expression(k, p, nodes, 0, 1) { return false }
+    tree.append(nodes, op, p.root)
+    return true
 }
 
-fn block(k: &[u8], p: &mut Cursor, depth: i32) -> bool {
+fn conditional(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32, parent: i32) -> bool {
+    let id = p.pos - 1
+    tree.start(nodes, id, tree.HEADER, p.pos)
+    tree.append(nodes, parent, id)
+    if !expression(k, p, nodes, 0, 1) { return false }
+    tree.append(nodes, id, p.root)
+    let yes = p.pos
+    if !block(k, p, nodes, depth, yes) { return false }
+    tree.start(nodes, yes, tree.THEN, yes + 1)
+    tree.append(nodes, id, yes)
+    if take(k, p, t.ELSE) {
+        let other = p.pos - 1
+        tree.start(nodes, other, tree.HEADER, p.pos)
+        if take(k, p, t.IF) {
+            if !conditional(k, p, nodes, depth + 1, other) { return false }
+        } else if !block(k, p, nodes, depth, other) {
+            return false
+        }
+        if nodes[other].first >= 0 { tree.append(nodes, id, other) }
+    }
+    return true
+}
+
+fn block(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32, parent: i32) -> bool {
     if depth > MAX_DEPTH { return too_deep(p) }
     if !take(k, p, t.LBRACE) { return false }
     while !take(k, p, t.RBRACE) {
+        let id = p.pos
         if take(k, p, t.IF) {
-            var level = depth + 1
-            while true {
-                if !expression(k, p, 0, 1) || !block(k, p, level) { return false }
-                if !take(k, p, t.ELSE) { break }
-                if !take(k, p, t.IF) {
-                    if !block(k, p, level) { return false }
-                    break
-                }
-                level = level + 1
-            }
+            if !conditional(k, p, nodes, depth + 1, parent) { return false }
         } else if take(k, p, t.WHILE) {
-            if !expression(k, p, 0, 1) || !block(k, p, depth + 1) { return false }
-        } else if at(k, p.pos) == t.LBRACE {
-            if !block(k, p, depth + 1) { return false }
+            tree.start(nodes, id, tree.HEADER, p.pos)
+            tree.append(nodes, parent, id)
+            if !expression(k, p, nodes, 0, 1) { return false }
+            tree.append(nodes, id, p.root)
+            if !block(k, p, nodes, depth + 1, id) { return false }
+        } else if at(k, id) == t.LBRACE {
+            tree.start(nodes, id, tree.BLOCK, id + 1)
+            tree.append(nodes, parent, id)
+            if !block(k, p, nodes, depth + 1, id) { return false }
         } else {
-            if !simple(k, p) { return false }
+            if !simple(k, p, nodes, parent) { return false }
             take(k, p, t.SEMI)
         }
     }
     return true
 }
 
-fn function(k: &[u8], p: &mut Cursor) -> bool {
+fn function(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], id: i32) -> bool {
     if !name(k, p) || !take(k, p, t.LPAREN) { return false }
     while !take(k, p, t.RPAREN) {
         if !name(k, p) || !take(k, p, t.COLON) || !type_name(k, p) { return false }
         if take(k, p, t.RPAREN) { break }
         if !take(k, p, t.COMMA) { return false }
     }
-    return take(k, p, t.ARROW) && type_name(k, p) && block(k, p, 0)
+    if !take(k, p, t.ARROW) || !type_name(k, p) { return false }
+    tree.start(nodes, id, tree.HEADER, p.pos)
+    return block(k, p, nodes, 0, id)
 }
 
-fn structure(k: &[u8], p: &mut Cursor) -> bool {
-    if !name(k, p) || !take(k, p, t.LBRACE) { return false }
-    if at(k, p.pos) == t.RBRACE { return false }
+fn structure(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], id: i32) -> bool {
+    if !name(k, p) { return false }
+    tree.start(nodes, id, tree.HEADER, p.pos)
+    if !take(k, p, t.LBRACE) || at(k, p.pos) == t.RBRACE { return false }
     while !take(k, p, t.RBRACE) {
+        let field = p.pos
         if !name(k, p) || !take(k, p, t.COLON) || !scalar(k, p) { return false }
+        tree.start(nodes, field, tree.MEMBER, p.pos)
+        tree.append(nodes, id, field)
         if take(k, p, t.RBRACE) { break }
         if !take(k, p, t.COMMA) { return false }
     }
     return true
 }
 
-pub fn declaration(k: &[u8], p: &mut Cursor) -> bool {
+fn declaration(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], id: i32) -> bool {
     take(k, p, t.PUB)
-    if take(k, p, t.FN) { return function(k, p) }
+    if take(k, p, t.FN) { return function(k, p, nodes, id) }
     if take(k, p, t.CONST) {
         if !name(k, p) || !take(k, p, t.COLON) || !scalar(k, p) { return false }
-        if !take(k, p, t.EQUAL) || !expression(k, p, 0, 1) { return false }
+        tree.start(nodes, id, tree.HEADER, p.pos)
+        if !take(k, p, t.EQUAL) || !expression(k, p, nodes, 0, 1) { return false }
+        tree.append(nodes, id, p.root)
         take(k, p, t.SEMI)
         return true
     }
     take(k, p, t.PACKED)
-    return take(k, p, t.STRUCT) && structure(k, p)
+    return take(k, p, t.STRUCT) && structure(k, p, nodes, id)
+}
+
+// The caller supplies a fresh table with all child and sibling links set to -1.
+pub fn parse(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193]) -> bool {
+    if !imports(k, p) { return false }
+    while p.pos < k.len {
+        let id = p.pos
+        if !declaration(k, p, nodes, id) { return false }
+        tree.append(nodes, tree.MODULE, id)
+    }
+    return true
 }

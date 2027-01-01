@@ -26,7 +26,7 @@ fn main() -> i32 {
     var i = 0
     while i < count {
         print_token(source, &tokens[i])
-        i = i + 1
+        i += 1
     }
     return 0
 }

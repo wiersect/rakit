@@ -3,6 +3,7 @@ mod common;
 pub mod native;
 
 use common::TempDir;
+use std::fmt::Write;
 use std::fs::{self, File};
 use std::process::{Command, Output};
 
@@ -135,4 +136,29 @@ fn append_creates_then_extends_a_log() {
     assert_eq!(fs::read_to_string(log).unwrap(), "first entry\n\nλ\n");
     assert_eq!(run(&dir, &["invalid"], &[]).status.code(), Some(2));
     assert!(!dir.0.join("invalid").exists());
+}
+
+#[test]
+fn frequency_counts_are_sorted_and_survive_chunk_boundaries() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("freq");
+    for (input, expected) in [
+        (&b""[..], ""),
+        (b"abracadabra", "61 5\n62 2\n63 1\n64 1\n72 2\n"),
+        (b"\xff\0\n\xff", "00 1\n0A 1\nFF 2\n"),
+    ] {
+        let output = run(&dir, &[], input);
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+    let bytes: Vec<u8> = (0..=255).rev().cycle().take(65537).collect();
+    let mut expected = String::new();
+    for i in 0..=255 {
+        writeln!(expected, "{i:02X} {}", if i == 255 { 257 } else { 256 }).unwrap();
+    }
+    let output = run(&dir, &[], &bytes);
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(output.stdout, expected.as_bytes());
 }

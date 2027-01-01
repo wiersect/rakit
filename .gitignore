@@ -37,3 +37,7 @@
 /tokens
 /examples/lexer/outline
 /outline
+/examples/lexer/ast
+/ast
+/examples/freq
+/freq
