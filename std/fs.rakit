@@ -1,0 +1,24 @@
+// Retry short writes. A failed call may already have written a prefix.
+pub fn write_all(fd: i32, data: &[u8]) -> i32 {
+    var sent = 0
+    while sent < data.len {
+        let n = write(fd, &data[sent..])
+        if n < 0 { return n }
+        if n == 0 { return -5 } // EIO: no progress on a nonempty write.
+        sent = sent + n
+    }
+    return sent
+}
+
+// Stream between independent files using the caller's buffer.
+// The caller owns and closes both descriptors.
+pub fn copy(src: i32, dst: i32, buffer: &mut [u8]) -> i32 {
+    if buffer.len == 0 { return -22 }
+    while true {
+        let n = read(src, buffer)
+        if n <= 0 { return n }
+        let sent = write_all(dst, &buffer[..n])
+        if sent < 0 { return sent }
+    }
+    return 0
+}

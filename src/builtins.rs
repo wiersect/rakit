@@ -1,6 +1,6 @@
 //! Shared signatures for the module loader, type checker and IR lowering.
 use crate::ast::{Scalar, Type};
-use crate::ir::{Inst, Slot};
+use crate::ir::{Inst, OpenMode, Slot};
 
 pub const BYTES: Type = Type::Slice(Scalar::U8, false);
 const BUFFER: Type = Type::Slice(Scalar::U8, true);
@@ -29,7 +29,25 @@ const FUNCTIONS: &[Builtin] = &[
         name: "std.fs.open",
         params: &[BYTES],
         result: Type::I32,
-        lower: |dst, args| Inst::Open(dst, args[0]),
+        lower: |dst, args| Inst::Open(dst, args[0], OpenMode::Read),
+    },
+    Builtin {
+        name: "std.fs.create",
+        params: &[BYTES],
+        result: Type::I32,
+        lower: |dst, args| Inst::Open(dst, args[0], OpenMode::Create),
+    },
+    Builtin {
+        name: "std.fs.append",
+        params: &[BYTES],
+        result: Type::I32,
+        lower: |dst, args| Inst::Open(dst, args[0], OpenMode::Append),
+    },
+    Builtin {
+        name: "std.fs.write",
+        params: &[Type::I32, BYTES],
+        result: Type::I32,
+        lower: |dst, args| Inst::FileWrite(dst, args[0], args[1]),
     },
     Builtin {
         name: "std.fs.read",

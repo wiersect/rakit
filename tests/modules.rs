@@ -434,6 +434,42 @@ fn process_intrinsics_respect_aliases_and_module_boundaries() {
     for call in ["env.arg_count()", "fs.close(0)"] {
         assert!(compile(&format!("fn main() -> i32 {{ return {call} }}")).is_err());
     }
-    let error = compile("import std.fs fn main() -> i32 { return fs.write(1) }").unwrap_err();
-    assert!(error.message.contains("no public function 'write'"));
+    let error = compile("import std.fs fn main() -> i32 { return fs.missing(1) }").unwrap_err();
+    assert!(error.message.contains("no public function 'missing'"));
+}
+
+#[test]
+fn deferred_calls_resolve_imports_in_the_defining_module() {
+    let dir = project(&[
+        (
+            "main.rakit",
+            r#"
+            import worker
+            fn main() -> i32 {
+                defer io.println("main")
+                return worker.run()
+            }
+        "#,
+        ),
+        (
+            "worker.rakit",
+            r#"
+            import log as out
+            import std.fs as files
+            const FD: i32 = 1
+            fn name() -> i32 { return 7 }
+            pub fn run() -> i32 {
+                defer out.number(name())
+                defer files.write_all(FD, "worker\n")
+                return 0
+            }
+        "#,
+        ),
+        (
+            "log.rakit",
+            "pub fn number(x: i32) -> i32 { io.println(x) return x }",
+        ),
+    ]);
+    compile_file(dir.0.join("app/main.rakit")).unwrap();
+    run(&dir, "worker\n7\nmain\n");
 }

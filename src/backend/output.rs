@@ -1,7 +1,23 @@
 //! Emit only the process and I/O helpers used by the source program.
 use super::sequences::length_offset;
 use crate::ast::Type;
+use crate::ir::OpenMode;
 use std::fmt::Write;
+
+// Linux x86-64 open(2) flags. The host building rakitc may use different values.
+fn open_flags(mode: OpenMode) -> u32 {
+    const O_WRONLY: u32 = 0o1;
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_APPEND: u32 = 0o2000;
+    const O_NOFOLLOW: u32 = 0o400000;
+
+    match mode {
+        OpenMode::Read => 0,
+        OpenMode::Create => O_WRONLY | O_CREAT | O_EXCL,
+        OpenMode::Append => O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Output {
@@ -12,6 +28,7 @@ pub(super) struct Output {
     reads: bool,
     stdin: bool,
     writes: bool,
+    file_writes: bool,
     opens: bool,
     arguments: bool,
 }
@@ -24,8 +41,9 @@ impl Output {
         writeln!(out, "    mov [rbp - {}], edx", length_offset(dst)).unwrap();
     }
 
-    pub fn open(&mut self, out: &mut String, path: usize, dst: usize) {
+    pub fn open(&mut self, out: &mut String, mode: OpenMode, path: usize, dst: usize) {
         self.opens = true;
+        writeln!(out, "    mov edi, {}", open_flags(mode)).unwrap();
         byte_io(out, "rakit_open", path, dst);
     }
 
@@ -33,6 +51,12 @@ impl Output {
         self.reads = true;
         writeln!(out, "    mov edi, [rbp - {fd}]").unwrap();
         byte_io(out, "rakit_read", slice, dst);
+    }
+
+    pub fn file_write(&mut self, out: &mut String, fd: usize, slice: usize, dst: usize) {
+        self.file_writes = true;
+        writeln!(out, "    mov edi, [rbp - {fd}]").unwrap();
+        byte_io(out, "rakit_file_write", slice, dst);
     }
 
     pub fn read(&mut self, out: &mut String, slice: usize, dst: usize) {
@@ -132,6 +156,9 @@ impl Output {
         }
         if self.writes {
             out.push_str(include_str!("write.asm"));
+        }
+        if self.file_writes {
+            out.push_str(include_str!("file_write.asm"));
         }
         if self.numbers {
             out.push_str(include_str!("integer.asm"));

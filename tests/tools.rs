@@ -94,3 +94,45 @@ fn failed_decimal_parsing_does_not_change_the_destination() {
         "7\n42\n",
     );
 }
+
+#[test]
+fn copy_streams_large_files_and_preserves_existing_destinations() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("copy");
+    let input = dir.0.join("source file");
+    let destination = dir.0.join("copy.bin");
+    let bytes = (0..=255u8).cycle().take(32771).collect::<Vec<_>>();
+    fs::write(&input, &bytes).unwrap();
+    let output = run(&dir, &["source file", "copy.bin"], &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    fs::write(&input, "new contents").unwrap();
+    let repeat = run(&dir, &["source file", "copy.bin"], &[]);
+    assert_eq!(repeat.status.code(), Some(1));
+    assert_eq!(repeat.stderr, b"Destination already exists\n");
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    let missing = run(&dir, &["missing", "absent"], &[]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(!dir.0.join("absent").exists());
+    assert_eq!(run(&dir, &[], &[]).status.code(), Some(2));
+}
+
+#[test]
+fn append_creates_then_extends_a_log() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("append");
+    for line in ["first entry", "", "λ"] {
+        let output = run(&dir, &["events.log", line], &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+    let log = dir.0.join("events.log");
+    assert_eq!(fs::read_to_string(log).unwrap(), "first entry\n\nλ\n");
+    assert_eq!(run(&dir, &["invalid"], &[]).status.code(), Some(2));
+    assert!(!dir.0.join("invalid").exists());
+}

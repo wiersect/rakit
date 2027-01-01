@@ -1,0 +1,41 @@
+import std.env
+import std.fs
+
+// Stream a file into a new destination without overwriting an existing path.
+fn main() -> i32 {
+    if env.arg_count() != 3 {
+        io.write_err("Usage: copy SOURCE DESTINATION\n")
+        return 2
+    }
+
+    let src = fs.open(env.arg(1))
+    if src < 0 {
+        io.write_err("Cannot open source\n")
+        return 1
+    }
+    defer fs.close(src)
+
+    let dst = fs.create(env.arg(2))
+    if dst < 0 {
+        if dst == -17 {
+            io.write_err("Destination already exists\n")
+        } else {
+            io.write_err("Cannot create destination\n")
+        }
+        return 1
+    }
+
+    var buffer: [u8; 16384] = [0; 16384]
+    let copied = fs.copy(src, dst, &mut buffer[..])
+    // Check the output close explicitly so a delayed write error is visible.
+    let closed = fs.close(dst)
+    if copied < 0 {
+        io.write_err("Copy failed. The destination may be incomplete.\n")
+        return 1
+    }
+    if closed < 0 {
+        io.write_err("Failed to close destination\n")
+        return 1
+    }
+    return 0
+}

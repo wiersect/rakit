@@ -208,6 +208,7 @@ pub enum StmtKind {
     Block(Vec<Stmt>),
     Assign(Expr, Expr),
     Call(Expr),
+    Defer(Box<StmtKind>),
     PrintText(String),
     PrintValue(Expr),
     Break,

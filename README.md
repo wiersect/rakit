@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.6** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.7** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,7 +46,67 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.6
+## What's new in 0.0.7
+
+Rakit can create files, append data and copy binary streams. The new
+`defer` statement schedules a call for the end of a block, so a function
+can release resources even when it returns early.
+
+Try the [append](examples/append.rakit) and [copy](examples/copy.rakit)
+examples in a fresh directory. These commands leave the files available
+for inspection.
+
+```sh
+./bin/rakitc examples/append.rakit -o append
+./bin/rakitc examples/copy.rakit -o copy
+demo=$(mktemp -d)
+./append "$demo/events.log" "started"
+./copy "$demo/events.log" "$demo/snapshot.log"
+./append "$demo/events.log" "finished"
+cat "$demo/events.log"
+cat "$demo/snapshot.log"
+```
+
+```text
+started
+finished
+started
+```
+
+The snapshot contains only the first entry. Running the same copy command
+again exits with status 1 and leaves the snapshot intact. `fs.create`
+requires a new path. `fs.append` creates a missing file and places each
+write at the end of an existing file.
+
+### Schedule cleanup at block exit
+
+```rakit
+import std.fs
+
+fn write_message(path: &[u8]) -> i32 {
+    let fd = fs.create(path)
+    if fd < 0 { return 1 }
+    defer fs.close(fd)
+    if fs.write_all(fd, "Hello, Rakit!\n") < 0 { return 1 }
+    return 0
+}
+
+fn main() -> i32 {
+    return write_message("greeting.txt")
+}
+```
+
+Each path after `defer` closes the descriptor on a normal return.
+Arguments are evaluated immediately. The block executes deferred calls in
+reverse order and discards their results. The [copy example](examples/copy.rakit)
+closes its destination explicitly so it can report a close error. A failed
+write can leave partial data. Traps skip deferred calls.
+
+See [deferred calls](docs/language-v0.1.md#deferred-calls) and
+[file input and output](docs/language-v0.1.md#file-input-and-output) for
+details.
+
+## Read arguments and files
 
 Rakit programs can read command-line arguments, open files by path and
 send diagnostics to standard error. Text literals now work as immutable
@@ -107,7 +167,7 @@ fn main() -> i32 {
 and a text literal have type `&[u8]`. Indexing and `.len` work in bytes.
 Arguments preserve the original Linux bytes, including non-UTF-8 names.
 
-The [file functions](docs/language-v0.1.md#file-input) return negative
+The [file functions](docs/language-v0.1.md#file-input-and-output) return negative
 Linux error numbers on failure. A read can return fewer bytes than the
 buffer holds. To copy a whole file, keep reading until a nonempty read
 request returns zero, as shown in [cat.rakit](examples/cat.rakit).
@@ -219,8 +279,8 @@ fails compilation. In a function, a failed cast exits with status 106.
 ### Embedded standard library
 
 The compiler includes the standard modules. You can copy `bin/rakitc` to a
-different directory and use the same imports. Four modules are written
-in Rakit. The compiler implements `std.env`, `std.fs` and `std.io` directly.
+different directory and use the same imports. Five modules include Rakit
+source. The compiler provides the low-level file and process operations.
 
 | Import | Available operations |
 | --- | --- |
@@ -229,7 +289,7 @@ in Rakit. The compiler implements `std.env`, `std.fs` and `std.io` directly.
 | [`std.ascii`](std/ascii.rakit) | `LF`, `SPACE`, `is_alpha`, `is_digit`, `is_space`, `to_lower`, `to_upper` and decimal `parse_u32` |
 | [`std.bytes`](std/bytes.rakit) | `find`, `count`, `equal` and `fill` on byte slices |
 | [`std.env`](docs/language-v0.1.md#process-arguments) | `arg_count` and `arg` for command-line arguments |
-| [`std.fs`](docs/language-v0.1.md#file-input) | `open`, `read` and `close` for read-only file access |
+| [`std.fs`](docs/language-v0.1.md#file-input-and-output) | `open`, `create`, `append`, `read`, `write`, `close` and two [Rakit helpers](std/fs.rakit), `write_all` and `copy` |
 | `std.io` | `read`, `write` and `write_err` for byte slices, `println` for shared byte slices and scalars. The `io` name also works without an import. |
 
 The [letter counter](examples/stdlib.rakit) uses a bit mask to count the
@@ -386,6 +446,8 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [copy.rakit](examples/copy.rakit) | Copy a file into a new destination with a 16 KiB buffer | 0 on success, 1 on I/O failure, 2 for invalid arguments |
+| [append.rakit](examples/append.rakit) | Append a line to a log file | 0 on success, 1 on I/O failure, 2 for invalid arguments |
 | [cat.rakit](examples/cat.rakit) | Concatenate files and standard input in argument order | 0 on success, 1 on input failure |
 | [head.rakit](examples/head.rakit) | Read the first N lines from standard input | 0 on success, 2 for invalid arguments |
 | [wc.rakit](examples/wc.rakit) | Count lines, words and bytes across read boundaries | 0 |
@@ -451,10 +513,10 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.6 supports multi-file programs with integer and boolean values,
+Version 0.0.7 supports multi-file programs with integer and boolean values,
 compile-time constants, mutable locals, fixed arrays, structs, scoped
 references, borrowed slices, functions, recursion, branches, loops,
-command-line arguments, standard streams and read-only file access.
+deferred calls, command-line arguments, standard streams and file I/O.
 Generated programs use Linux system calls and require no C runtime or
 garbage collector.
 
@@ -463,6 +525,6 @@ that live for the duration of the process. For local storage, the compiler
 uses lexical borrow scopes and treats each array or struct as one region.
 It rejects reference returns and moves of outer aggregates inside
 loops. Struct fields must be scalars. Pass structs by reference to functions.
-Raw pointers, heap allocation, growable strings, writing files by path,
+Raw pointers, heap allocation, growable strings, random-access file I/O,
 inline assembly and self-hosting remain future work. See the
 [language draft](docs/language-v0.1.md) for implementation limits.

@@ -1,0 +1,28 @@
+import std.env
+import std.fs
+
+// Append a message followed by one line feed. Create the log on first use.
+fn main() -> i32 {
+    if env.arg_count() != 3 {
+        io.write_err("Usage: append FILE MESSAGE\n")
+        return 2
+    }
+    let fd = fs.append(env.arg(1))
+    if fd < 0 {
+        io.write_err("Cannot open file for appending\n")
+        return 1
+    }
+
+    var status = fs.write_all(fd, env.arg(2))
+    if status >= 0 { status = fs.write_all(fd, "\n") }
+    let closed = fs.close(fd)
+    if status < 0 {
+        io.write_err("Append failed\n")
+        return 1
+    }
+    if closed < 0 {
+        io.write_err("Failed to close file\n")
+        return 1
+    }
+    return 0
+}

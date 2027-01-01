@@ -12,7 +12,14 @@ pub struct Function {
     pub body: Vec<Inst>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    Read,
+    Create,
+    Append,
+}
+
+#[derive(Debug, Clone)]
 pub enum Inst {
     Const(Slot, u64),
     InitStruct(Slot, Vec<(usize, Slot)>),
@@ -33,7 +40,8 @@ pub enum Inst {
     Bytes(Slot, String),
     ArgCount(Slot),
     Arg(Slot, Slot),
-    Open(Slot, Slot),
+    Open(Slot, Slot, OpenMode),
+    FileWrite(Slot, Slot, Slot),
     FileRead(Slot, Slot, Slot),
     Close(Slot, Slot),
     PrintBytes(Slot),
@@ -140,7 +148,15 @@ impl std::fmt::Display for Function {
                 Bytes(dst, text) => writeln!(f, "  %{dst}: &[u8] = bytes {text:?}")?,
                 ArgCount(dst) => writeln!(f, "  %{dst}: i32 = env.arg_count")?,
                 Arg(dst, index) => writeln!(f, "  %{dst}: &[u8] = env.arg %{index}")?,
-                Open(dst, path) => writeln!(f, "  %{dst}: i32 = fs.open %{path}")?,
+                Open(dst, path, mode) => {
+                    let name = match mode {
+                        OpenMode::Read => "open",
+                        OpenMode::Create => "create",
+                        OpenMode::Append => "append",
+                    };
+                    writeln!(f, "  %{dst}: i32 = fs.{name} %{path}")?
+                }
+                FileWrite(dst, fd, buf) => writeln!(f, "  %{dst}: i32 = fs.write %{fd}, %{buf}")?,
                 FileRead(dst, fd, buf) => writeln!(f, "  %{dst}: i32 = fs.read %{fd}, %{buf}")?,
                 Close(dst, fd) => writeln!(f, "  %{dst}: i32 = fs.close %{fd}")?,
                 PrintBytes(slot) => writeln!(f, "  println_bytes %{slot}")?,

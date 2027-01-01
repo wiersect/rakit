@@ -384,24 +384,6 @@ impl<'s> Parser<'s, '_> {
 
     fn simple_statement(&mut self) -> Result<StmtKind> {
         let token = self.current();
-        if self.is_io(token.text)
-            && self.tokens[self.pos + 1].text == "."
-            && self.tokens[self.pos + 2].text == "println"
-            && self.tokens[self.pos + 3].text == "("
-        {
-            self.pos += 3;
-            self.expect("(")?;
-            let argument = self.current();
-            let statement = if argument.kind == Kind::Text && self.tokens[self.pos + 1].text == ")"
-            {
-                self.pos += 1;
-                StmtKind::PrintText(decode_text(argument.text))
-            } else {
-                StmtKind::PrintValue(self.expression()?)
-            };
-            self.expect(")")?;
-            return Ok(statement);
-        }
         if self.take("let") || self.take("var") {
             let name = self.name()?;
             let ty = if self.take(":") {
@@ -426,10 +408,48 @@ impl<'s> Parser<'s, '_> {
         if self.take("continue") {
             return Ok(StmtKind::Continue);
         }
+        let deferred = self.take("defer");
+        let statement = self.call_or_assignment(deferred)?;
+        Ok(if deferred {
+            StmtKind::Defer(Box::new(statement))
+        } else {
+            statement
+        })
+    }
+
+    fn call_or_assignment(&mut self, deferred: bool) -> Result<StmtKind> {
+        let token = self.current();
+        if deferred && token.kind != Kind::Name {
+            return Err(self.expected("a function call after `defer`"));
+        }
+        if self.is_io(token.text)
+            && self.tokens[self.pos + 1].text == "."
+            && self.tokens[self.pos + 2].text == "println"
+            && self.tokens[self.pos + 3].text == "("
+        {
+            self.pos += 3;
+            self.expect("(")?;
+            let argument = self.current();
+            let statement = if argument.kind == Kind::Text && self.tokens[self.pos + 1].text == ")"
+            {
+                self.pos += 1;
+                StmtKind::PrintText(decode_text(argument.text))
+            } else {
+                StmtKind::PrintValue(self.expression()?)
+            };
+            self.expect(")")?;
+            return Ok(statement);
+        }
         if token.kind != Kind::Name && !matches!(token.text, "*" | "(") {
             return Err(self.expected("a statement or `}`"));
         }
         let target = self.expression()?;
+        if deferred && !matches!(target.kind, ExprKind::Call(..)) {
+            return Err(Diagnostic::new(
+                target.span,
+                "expected a function call after `defer`",
+            ));
+        }
         if self.take("=") {
             if !matches!(
                 target.kind,
@@ -1493,6 +1513,76 @@ mod tests {
         assert!(matches!(rhs.kind, ExprKind::Binary(Binary::Mul, _, _)));
         assert!(matches!(inner[3].kind, StmtKind::Call(_)));
         assert!(matches!(body[2].kind, StmtKind::If(..)));
+    }
+
+    #[test]
+    fn defer_accepts_direct_calls_qualified_calls_and_both_print_forms() {
+        let source = r#"
+            fn f(fd: i32) -> i32 {
+                defer release();
+                defer files.close(fd)
+                defer io.println("done\n")
+                defer out.println(step(fd));
+                defer out.write_err("bye")
+                return 0
+            }
+        "#;
+        let aliases = HashMap::from([("files", "std.fs"), ("out", "std.io")]);
+        let module = parse_tokens(
+            crate::lexer::lex(source).unwrap(),
+            0,
+            &HashMap::new(),
+            &aliases,
+        )
+        .unwrap();
+        let body = &module.functions[0].body;
+        let deferred = |i: usize| {
+            let StmtKind::Defer(statement) = &body[i].kind else {
+                panic!("expected a deferred call")
+            };
+            statement.as_ref()
+        };
+        let span = body[0].span;
+        assert_eq!(&source[span.start..span.end], "defer release();");
+        for (i, expected, count) in [
+            (0, "release", 0),
+            (1, "files.close", 1),
+            (4, "std.io.write_err", 1),
+        ] {
+            let StmtKind::Call(call) = deferred(i) else {
+                panic!("expected a function call")
+            };
+            assert!(matches!(&call.kind, ExprKind::Call(name, args)
+                if name == expected && args.len() == count));
+        }
+        assert!(matches!(deferred(2), StmtKind::PrintText(s) if s == "done\n"));
+        assert!(matches!(deferred(3), StmtKind::PrintValue(expr)
+            if matches!(&expr.kind, ExprKind::Call(name, _) if name == "step")));
+        assert!(matches!(body[5].kind, StmtKind::Return(_)));
+    }
+
+    #[test]
+    fn defer_rejects_non_calls_and_nested_defer_without_recursion() {
+        for target in [
+            "",
+            "x",
+            "x = 1",
+            "let x = f()",
+            "return f()",
+            "break",
+            "{ f() }",
+            "f() + 1",
+            "add.wrap(1, 2)",
+            "io.println()",
+            "io.println(1, 2)",
+        ] {
+            let source = format!("fn f() -> i32 {{ defer {target} }}");
+            assert!(parse(&source).is_err(), "{target}");
+        }
+        let source = format!("fn f() -> i32 {{ {}f() }}", "defer ".repeat(10_000));
+        let err = parse(&source).unwrap_err();
+        assert!(err.message.contains("a function call after `defer`"));
+        assert_eq!(err.span.start, "fn f() -> i32 { defer ".len());
     }
 
     #[test]

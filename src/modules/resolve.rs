@@ -122,30 +122,36 @@ impl Scope<'_> {
 
     fn block(&self, body: &mut [Stmt]) -> Result<()> {
         for stmt in body {
-            match &mut stmt.kind {
-                StmtKind::Let(name, _, value) | StmtKind::Var(name, _, value) => {
-                    self.local(name)?;
-                    self.expression(value)?;
-                }
-                StmtKind::If(cond, yes, no) => {
-                    self.expression(cond)?;
-                    self.block(yes)?;
-                    self.block(no)?;
-                }
-                StmtKind::While(cond, body) => {
-                    self.expression(cond)?;
-                    self.block(body)?;
-                }
-                StmtKind::Block(body) => self.block(body)?,
-                StmtKind::Assign(target, value) => {
-                    self.expression(target)?;
-                    self.expression(value)?;
-                }
-                StmtKind::Call(e) | StmtKind::PrintValue(e) | StmtKind::Return(e) => {
-                    self.expression(e)?
-                }
-                StmtKind::Break | StmtKind::Continue | StmtKind::PrintText(_) => {}
+            self.statement(&mut stmt.kind)?;
+        }
+        Ok(())
+    }
+
+    fn statement(&self, kind: &mut StmtKind) -> Result<()> {
+        match kind {
+            StmtKind::Defer(action) => self.statement(action)?,
+            StmtKind::Let(name, _, value) | StmtKind::Var(name, _, value) => {
+                self.local(name)?;
+                self.expression(value)?;
             }
+            StmtKind::If(cond, yes, no) => {
+                self.expression(cond)?;
+                self.block(yes)?;
+                self.block(no)?;
+            }
+            StmtKind::While(cond, body) => {
+                self.expression(cond)?;
+                self.block(body)?;
+            }
+            StmtKind::Block(body) => self.block(body)?,
+            StmtKind::Assign(target, value) => {
+                self.expression(target)?;
+                self.expression(value)?;
+            }
+            StmtKind::Call(e) | StmtKind::PrintValue(e) | StmtKind::Return(e) => {
+                self.expression(e)?
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::PrintText(_) => {}
         }
         Ok(())
     }

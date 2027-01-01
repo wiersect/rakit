@@ -1,5 +1,5 @@
 
-; Open RSI[0..RDX] read-only. Validate the entire slice before issuing
+; Open RSI[0..RDX] with the flags in EDI. Validate the slice before issuing
 ; the system call so an embedded NUL cannot silently truncate the path.
 rakit_open:
     cmp rdx, 4095
@@ -17,9 +17,10 @@ rakit_open:
     jmp .copy
 .terminate:
     mov byte [rsp + rcx], 0
+    mov esi, edi
     mov rdi, rsp
-    xor esi, esi
-    xor edx, edx
+    ; Linux ignores mode for read-only opens. Apply the process umask on create.
+    mov edx, 0o600
 .retry:
     mov eax, 2
     syscall

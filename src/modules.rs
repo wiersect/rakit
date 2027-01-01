@@ -120,7 +120,8 @@ impl Loader {
                 "std.ascii" => include_str!("../std/ascii.rakit"),
                 "std.bits" => include_str!("../std/bits.rakit"),
                 "std.bytes" => include_str!("../std/bytes.rakit"),
-                // Intrinsic modules export functions without Rakit source files.
+                "std.fs" => include_str!("../std/fs.rakit"),
+                // Some modules consist entirely of compiler intrinsics.
                 _ if crate::builtins::exports(name).next().is_some() => "",
                 _ => {
                     return Err(Diagnostic::new(

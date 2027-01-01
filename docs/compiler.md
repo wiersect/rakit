@@ -1,4 +1,4 @@
-# Inside rakitc 0.0.6
+# Inside rakitc 0.0.7
 
 The Rust bootstrap compiler builds a Rakit entry file and its imports into
 one Linux x86-64 program. The [library](../src/lib.rs) has two entry points.
@@ -23,6 +23,7 @@ uses `compile_file` and invokes external tools only for native builds.
 | Struct layout | [layout.rs](../src/layout.rs) | Compute field offsets, size and alignment in bytes |
 | Constant evaluation | [constants.rs](../src/constants.rs) | Resolve dependencies and evaluate typed scalar constants |
 | Semantic analysis | [check.rs](../src/check.rs) | Resolve signatures and bindings, check types and control flow, and lower expressions |
+| Calls and cleanup | [calls.rs](../src/check/calls.rs) | Check argument types, retain deferred borrows and emit cleanup paths |
 | Storage and borrowing | [check/storage.rs](../src/check/storage.rs) | Check moves, borrows and writes, and lower array, struct and reference operations |
 | Arrays and slices | [check/sequences.rs](../src/check/sequences.rs), [backend/sequences.rs](../src/backend/sequences.rs) | Check element types and ranges, fill repeated arrays and calculate addresses |
 | Typed IR | [ir.rs](../src/ir.rs) | Represent values and addresses as numbered slots and control flow as branches and labels |
@@ -43,14 +44,15 @@ Every source gets its own range of byte offsets. The file API maps
 diagnostic spans back to the corresponding source before rendering them.
 
 The compiler embeds the Rakit sources for [std.math](../std/math.rakit),
-[std.ascii](../std/ascii.rakit), [std.bits](../std/bits.rakit) and
-[std.bytes](../std/bytes.rakit). Editing these files requires rebuilding
-the compiler.
+[std.ascii](../std/ascii.rakit), [std.bits](../std/bits.rakit),
+[std.bytes](../std/bytes.rakit) and [std.fs](../std/fs.rakit). Editing
+these files requires rebuilding the compiler.
 
-The loader obtains the exports of `std.env`, `std.fs` and `std.io` from
-the built-in function table. After resolving aliases, the checker uses
-each function's signature to check arguments and borrows. It then emits
-the corresponding IR instruction directly. The parser also recognizes
+The loader adds the intrinsic exports of `std.env`, `std.fs` and `std.io`
+from the built-in function table to any functions declared in Rakit.
+After resolving aliases, the checker uses each function's signature to
+check arguments and borrows. It emits the corresponding IR instruction
+for a built-in function. The parser also recognizes
 the `io` prefix without an import and handles `io.println` as a statement.
 
 The loader processes dependencies before their importers. Each module
@@ -267,6 +269,29 @@ reference argument stays borrowed through the remaining arguments and
 the call. Functions receive arrays and structs by reference and return
 only scalars. These rules require no runtime borrow table.
 
+## Lowering deferred calls
+
+The [call checker](../src/check/calls.rs) prepares a call by evaluating
+its arguments left to right into typed slots. For an ordinary call, the
+checker emits the call instruction immediately and releases temporary
+argument borrows. For `defer`, it keeps the prepared instruction and
+retains the borrows until the block ends. Reading a mutable scalar makes
+a snapshot in a separate slot. Reference arguments keep their addresses.
+
+The checker remembers the number of pending calls on entry to each block
+and loop. Fallthrough emits the block's calls in reverse order. A `break`
+or `continue` runs calls registered since the current iteration began,
+then branches to the loop exit or condition. A `return` with pending calls
+first copies the scalar result into a dedicated slot. It runs all pending
+calls before returning the saved value.
+
+The checker builds these early-exit paths after the main body of the
+function. Jumps to the same destination reuse the portion of the path
+that runs the same pending calls. This keeps the emitted instruction count
+linear when a function alternates deferred calls with conditional returns.
+The compiled program needs no runtime cleanup stack. Traps and signals
+bypass these paths.
+
 ## Follow a reference into machine code
 
 The [backend tests](../src/backend.rs) include this mixed-argument call.
@@ -368,7 +393,7 @@ skip this step.
 Both sources live for the duration of the process. Their slice descriptors
 use ordinary frame slots. User-defined functions still return only scalars.
 
-## Read-only file access
+## File input and output
 
 The `std.fs` functions use Linux file descriptors represented as `i32`.
 They return negative Linux error numbers on failure. The caller checks
@@ -377,16 +402,32 @@ the result and closes each descriptor it opens.
 | Call | Behavior |
 | --- | --- |
 | `fs.open(path)` | Open a shared byte slice as a read-only path. Return a nonnegative descriptor on success. |
+| `fs.create(path)` | Create a new file for writing. Return a negative error when the path already exists. |
+| `fs.append(path)` | Create or append to a file. Reject a symbolic link at the final path component. |
+| `fs.write(fd, data)` | Return the result of one successful write, including a short count, or a negative error. |
 | `fs.read(fd, buffer)` | Read once into a mutable byte slice, retrying an interrupted call. Return the byte count, or zero at EOF or for an empty buffer. |
 | `fs.close(fd)` | Issue one close system call and return zero on success. Linux may release the descriptor even if the call reports an interruption, so the backend never retries it. |
 
 The [open helper](../src/backend/open.asm) rejects paths longer than
 4095 bytes with `-36` and embedded NUL bytes with `-22`. It copies the
 selected path bytes into a temporary 4096-byte stack buffer, adds a
-terminating NUL and calls Linux `open` with read-only flags. It retries
-on `EINTR` and releases the buffer before returning. File reads and
+terminating NUL and calls Linux `open`. The backend selects the open flags
+from `OpenMode`. Creation uses `O_WRONLY | O_CREAT | O_EXCL`. Append uses
+`O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW`. New files request mode
+`0600` before the process umask. The helper retries interrupted calls and
+releases its stack buffer before returning. File reads and
 standard input share the same read loop. Only `io.read` converts a
 negative result to exit status 107.
+
+The [single-write helper](../src/backend/file_write.asm) retries an
+interrupted write and returns zero immediately for an empty slice.
+[std/fs.rakit](../std/fs.rakit) builds two public functions on these
+instructions. `write_all` advances past each written prefix, returns the
+first negative error, and reports `-5` if a nonempty write makes no
+progress. `copy` reads into the caller's mutable buffer and writes each
+filled prefix with `write_all`. The caller selects distinct files and
+retains responsibility for both descriptors. Neither function rolls
+back a partially written file.
 
 ## Standard input and output
 
@@ -554,19 +595,21 @@ values inside Rakit before reducing the outcome to a small exit code.
 | [Stream tests](../tests/streams.rs) | Binary data, partial reads, EOF, empty buffers and descriptor failures |
 | [Process tests](../tests/process.rs) | Byte literals, argument indexing, non-UTF-8 arguments and standard error |
 | [File tests](../tests/files.rs) | Binary file reads, path validation, descriptor errors and short reads |
-| [Example tool tests](../tests/tools.rs) | Combining input streams, line limits and decimal parsing |
+| [File output tests](../tests/file_output.rs) | Exclusive creation, append, copy, rejected paths and error handling |
+| [Deferred call tests](../tests/defer.rs) | Capture order, borrows, loop exits, traps and shared cleanup paths |
+| [Example tool tests](../tests/tools.rs) | Stream processing, decimal parsing, copying files and appending logs |
 | [Command-line tests](../tests/cli.rs) | Text output without external tools, source preservation, errors and temporary files |
 | [Native tests](../tests/native.rs) | ELF execution, integer widths, shifts, struct layout, recursion, loops, mixed arguments, borrowing, traps and exact output |
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.6 adds
-   byte literals, process arguments, file reads and standard error. The
-   standard math, ASCII, bit and byte helpers are written in Rakit. Keep
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.7 adds
+   deferred calls, file creation and append operations. Rakit implements
+   the file copy and write loops as well as math, ASCII and bit helpers. Keep
    accepted and rejected programs as a common test suite for future compilers.
 2. **Stage 1, planned.** Extend Rakit with facilities for representing
-   syntax trees and writing output files. Write a second
-   compiler in Rakit. Build it with Stage 0 and run the same tests with
+   syntax trees and managing compiler data. Write a second compiler in
+   Rakit. Build it with Stage 0 and run the same tests with
    both compilers.
 3. **Stage 2, planned.** Use the Stage 1 binary to rebuild its Rakit sources.
    Run the tests again and compare normalized IR, emitted assembly and

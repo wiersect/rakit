@@ -5,8 +5,10 @@ use crate::constants::Value;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Function, Inst, Label, Slot};
 use crate::layout::Layout;
+use calls::Deferred;
 use std::collections::{HashMap, HashSet};
 
+mod calls;
 mod sequences;
 mod storage;
 
@@ -91,6 +93,13 @@ pub fn lower(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct Loop {
+    start: Label,
+    end: Label,
+    defer_base: usize,
+}
+
 struct Checker<'a> {
     functions: &'a Signatures<'a>,
     layouts: &'a [Layout],
@@ -98,7 +107,10 @@ struct Checker<'a> {
     scopes: Vec<HashMap<&'a str, Binding>>,
     loans: Vec<Loan>,
     moved: HashSet<&'a str>,
-    loops: Vec<(Label, Label)>,
+    loops: Vec<Loop>,
+    deferred: Vec<Deferred>,
+    cleanup: Vec<Inst>,
+    return_target: Option<(Slot, Label)>,
     ir: Function,
     next_label: Label,
 }
@@ -118,6 +130,9 @@ impl<'a> Checker<'a> {
             loans: Vec::new(),
             moved: HashSet::new(),
             loops: Vec::new(),
+            deferred: Vec::new(),
+            cleanup: Vec::new(),
+            return_target: None,
             ir: Function {
                 name: function.name.text.clone(),
                 params: function.params.len(),
@@ -142,6 +157,11 @@ impl<'a> Checker<'a> {
                     function.name.text, function.result
                 ),
             ));
+        }
+        self.ir.body.append(&mut self.cleanup);
+        if let Some((slot, label)) = self.return_target {
+            self.ir.body.push(Inst::Mark(label));
+            self.ir.body.push(Inst::Return(slot));
         }
         if crate::backend::frame_size(&self.ir.slots, self.layouts) > 1024 * 1024 {
             return Err(Diagnostic::new(
@@ -192,6 +212,7 @@ impl<'a> Checker<'a> {
     /// The result is true if control cannot fall through the end of the block.
     fn block(&mut self, stmts: &'a [Stmt]) -> Result<bool> {
         let base = self.loans.len();
+        let defer_base = self.deferred.len();
         self.scopes.push(HashMap::new());
         let mut terminated = false;
         for stmt in stmts {
@@ -204,29 +225,13 @@ impl<'a> Checker<'a> {
                     self.declare(name, *annotation, expr, mutable)?;
                 }
                 StmtKind::Assign(target, value) => self.assign(target, value)?,
-                StmtKind::Call(expr) => {
-                    if let ExprKind::Call(name, args) = &expr.kind {
-                        self.call(name, args, expr.span)?;
-                    } else {
-                        self.expr(expr, None)?;
-                    }
+                StmtKind::Call(_) | StmtKind::PrintText(_) | StmtKind::PrintValue(_) => {
+                    self.call_statement(&stmt.kind, false)?;
                 }
-                StmtKind::PrintText(text) => self.ir.body.push(Inst::PrintText(text.clone())),
-                StmtKind::PrintValue(expr) => {
-                    if matches!(expr.kind, ExprKind::Borrow(..)) || self.hint(expr) == Some(BYTES) {
-                        let base = self.loans.len();
-                        let bytes = self.reference(expr, true)?;
-                        self.require(bytes, Some(BYTES), expr.span)?;
-                        self.ir.body.push(Inst::PrintBytes(bytes));
-                        self.loans.truncate(base);
-                    } else {
-                        let value = self.expr(expr, None)?;
-                        self.ir.body.push(Inst::PrintValue(value));
-                    }
-                }
+                StmtKind::Defer(action) => self.call_statement(action, true)?,
                 StmtKind::Return(expr) => {
                     let result = self.expr(expr, Some(self.ir.result))?;
-                    self.ir.body.push(Inst::Return(result));
+                    self.return_value(result);
                     terminated = true;
                 }
                 StmtKind::Block(body) => terminated = self.block(body)?,
@@ -239,7 +244,11 @@ impl<'a> Checker<'a> {
                     self.ir.body.push(Inst::Mark(start));
                     let value = self.expr(condition, Some(Type::Bool))?;
                     self.ir.body.push(Inst::JumpIfFalse(value, end));
-                    self.loops.push((start, end));
+                    self.loops.push(Loop {
+                        start,
+                        end,
+                        defer_base: self.deferred.len(),
+                    });
                     if !self.block(body)? {
                         self.ir.body.push(Inst::Jump(start));
                     }
@@ -247,22 +256,23 @@ impl<'a> Checker<'a> {
                     self.ir.body.push(Inst::Mark(end));
                 }
                 StmtKind::Break | StmtKind::Continue => {
-                    let Some(&(start, end)) = self.loops.last() else {
+                    let Some(&current) = self.loops.last() else {
                         return Err(Diagnostic::new(
                             stmt.span,
                             "break and continue require an enclosing loop",
                         ));
                     };
                     let target = if matches!(stmt.kind, StmtKind::Break) {
-                        end
+                        current.end
                     } else {
-                        start
+                        current.start
                     };
-                    self.ir.body.push(Inst::Jump(target));
+                    self.exit_to(current.defer_base, target);
                     terminated = true;
                 }
             }
         }
+        self.finish_scope(defer_base, terminated);
         self.loans.truncate(base);
         for name in self.scopes.pop().unwrap().keys() {
             self.moved.remove(name);
@@ -373,59 +383,6 @@ impl<'a> Checker<'a> {
             ));
         }
         Ok(self.constant(ty, if negative { n.wrapping_neg() & mask } else { n }))
-    }
-
-    fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Result<Slot> {
-        if let Some(function) = builtins::lookup(name) {
-            let inputs = self.arguments(name, args, function.params.iter().copied(), span)?;
-            let dst = self.slot(function.result);
-            self.ir.body.push((function.lower)(dst, &inputs));
-            return Ok(dst);
-        }
-        let Some(&callee) = self.functions.get(name) else {
-            return Err(Diagnostic::new(span, format!("unknown function '{name}'")));
-        };
-        let params = callee.params.iter().map(|(_, ty)| *ty);
-        let inputs = self.arguments(name, args, params, span)?;
-        let dst = self.slot(callee.result);
-        self.ir.body.push(Inst::Call(dst, name.to_owned(), inputs));
-        Ok(dst)
-    }
-
-    fn arguments(
-        &mut self,
-        name: &str,
-        args: &[Expr],
-        params: impl ExactSizeIterator<Item = Type>,
-        span: Span,
-    ) -> Result<Vec<Slot>> {
-        if args.len() != params.len() {
-            let message = if name.starts_with("std.io.") {
-                format!("'{name}' expects one byte slice")
-            } else {
-                format!(
-                    "wrong number of arguments to '{name}': expected {}, found {}",
-                    params.len(),
-                    args.len()
-                )
-            };
-            return Err(Diagnostic::new(span, message));
-        }
-        // A borrowed argument stays live while later arguments are checked.
-        let base = self.loans.len();
-        let mut inputs = Vec::with_capacity(args.len());
-        for (arg, ty) in args.iter().zip(params) {
-            let input = if ty.is_ref() {
-                let slot = self.reference(arg, true)?;
-                self.require(slot, Some(ty), arg.span)?;
-                slot
-            } else {
-                self.expr(arg, Some(ty))?
-            };
-            inputs.push(input);
-        }
-        self.loans.truncate(base);
-        Ok(inputs)
     }
 
     fn expr(&mut self, expr: &Expr, expected: Option<Type>) -> Result<Slot> {

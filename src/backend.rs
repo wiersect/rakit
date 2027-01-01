@@ -364,9 +364,12 @@ fn emit_function(
                 writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
             }
             Inst::Arg(dst, index) => output.argument(out, offset(index), offset(dst)),
-            Inst::Open(dst, path) => output.open(out, offset(path), offset(dst)),
+            Inst::Open(dst, path, mode) => output.open(out, mode, offset(path), offset(dst)),
             Inst::FileRead(dst, fd, slice) => {
                 output.file_read(out, offset(fd), offset(slice), offset(dst));
+            }
+            Inst::FileWrite(dst, fd, slice) => {
+                output.file_write(out, offset(fd), offset(slice), offset(dst));
             }
             Inst::Close(dst, fd) => {
                 // Linux can release a descriptor even if close reports EINTR.
@@ -530,6 +533,41 @@ mod tests {
         assert!(!asm.contains("\nrakit_stdin_failed:"));
         assert!(!asm.contains("\nrakit_open:"));
         assert!(!asm.contains("\nrakit_write:"));
+    }
+
+    #[test]
+    fn file_writes_use_the_single_write_helper_for_all_calls() {
+        let asm = compile(
+            r#"import std.fs
+               fn main() -> i32 {
+                   let fd = fs.create("output.bin")
+                   if fd < 0 { return fd }
+                   fs.write(fd, "one")
+                   fs.write(fd, "two")
+                   return fs.close(fd)
+               }"#,
+        )
+        .unwrap()
+        .assembly();
+        assert_eq!(asm.matches("\nrakit_file_write:").count(), 1);
+        assert!(!asm.contains("\nrakit_write:"));
+        assert!(!asm.contains("\nrakit_write_fd:"));
+    }
+
+    #[test]
+    fn file_open_modes_share_one_path_validator() {
+        let asm = compile(
+            r#"import std.fs
+               fn main() -> i32 {
+                   fs.open("input.bin")
+                   fs.create("output.bin")
+                   return fs.append("output.bin")
+               }"#,
+        )
+        .unwrap()
+        .assembly();
+        assert_eq!(asm.matches("\nrakit_open:").count(), 1);
+        assert_eq!(asm.matches("call rakit_open\n").count(), 3);
     }
 
     #[test]

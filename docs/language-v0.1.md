@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.6** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.7** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -15,9 +15,9 @@ case-sensitive and match `[A-Za-z_][A-Za-z0-9_]*`. A `//` comment extends
 to the next line feed or end of file. A line break acts like a space.
 
 Rakit reserves all scalar type names as well as `import`, `as`, `pub`,
-`const`, `fn`, `struct`, `let`, `var`, `mut`, `return`, `if`, `else`, `while`,
-`break`, `continue`, `true` and `false`. The word `packed` acts as a modifier before
-`struct` and remains available as a name elsewhere.
+`const`, `fn`, `struct`, `let`, `var`, `mut`, `defer`, `return`, `if`, `else`,
+`while`, `break`, `continue`, `true` and `false`. The word `packed` acts as a
+modifier before `struct` and remains available as a name elsewhere.
 
 A decimal integer uses one or more digits. A hexadecimal integer starts
 with `0x` or `0X` followed by one or more hexadecimal digits. Both forms
@@ -49,9 +49,9 @@ block       = "{", { statement }, "}" ;
 statement   = simple, [ ";" ] | block | "while", expression, block
             | "if", expression, block, [ "else", block ] ;
 simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
-            | target, "=", expression | call
-            | "return", expression | "break" | "continue"
-            | output, ".", "println", "(", expression, ")" ;
+            | target, "=", expression | [ "defer" ], invocation
+            | "return", expression | "break" | "continue" ;
+invocation  = call | output, ".", "println", "(", expression, ")" ;
 output      = "io" | name ;
 target      = name | "*", name | name, "[", expression, "]" | name, ".", name ;
 call        = qualified, "(", [ arguments ], ")" ;
@@ -112,7 +112,7 @@ The compiler embeds [`std.math`](../std/math.rakit),
 `io.println`, `io.read`, `io.write` and `io.write_err` without an import.
 An explicit import can give it another name. Use `import std.env` for
 [process arguments](#process-arguments) and `import std.fs` for
-[file input](#file-input).
+[file input and output](#file-input-and-output).
 
 ```rakit
 import std.bits
@@ -172,6 +172,35 @@ every loop could run zero times. These rules apply even to literal
 conditions. Statements after an unconditional `return`, `break` or
 `continue` are unreachable and rejected. The same applies after a block
 or conditional for which no path falls through.
+
+### Deferred calls
+
+`defer` schedules one call for the end of the surrounding block. It accepts
+local functions, qualified calls such as `fs.close(fd)` and `io.println`,
+including calls through import aliases. Arguments evaluate immediately,
+once each, from left to right. The call captures each scalar's current
+value. A reference or slice keeps its shared or exclusive borrow active
+through the end of the block. The call's result is discarded.
+
+Each block runs its deferred calls in reverse registration order. Reaching
+the closing brace runs that block's calls. A `return` first computes the
+return value, then runs deferred calls from the innermost block outward.
+`break` and `continue` run calls only for the blocks they exit, including
+the current loop iteration. A trap or terminating signal skips any pending
+calls.
+
+```rakit
+fn main() -> i32 {
+    var n = 1
+    defer io.println(n)
+    n = 2
+    defer io.println(n)
+    return 0
+}
+```
+
+This prints `2` followed by `1` on separate lines. The first call retains
+the value of `n` from before the assignment.
 
 ### Names, values and memory
 
@@ -438,22 +467,54 @@ fn main() -> i32 {
 This program copies standard input byte for byte. The exclusive borrow
 ends when `io.read` returns. The next call borrows only the bytes read.
 
-### File input
+### File input and output
 
-After `import std.fs`, these operations return an `i32`. A negative result
-is a Linux error number with its sign reversed. Check it before using
-the result as a descriptor or byte count.
+After `import std.fs`, all file functions return an `i32`. A negative
+result is a negated Linux error number. Check the result before using it
+as a descriptor or byte count. File descriptors have type `i32`.
+
+`fs.open`, `fs.create` and `fs.append` copy a shared `&[u8]` path and return
+a nonnegative descriptor on success. An embedded null byte fails with −22
+and a path longer than 4,095 bytes fails with −36. Both creation operations
+request mode `0600` (owner read and write) before the process umask applies.
 
 | Call | Behavior |
 | --- | --- |
-| `fs.open(path)` | Copies a shared `&[u8]` path and opens it for reading. Returns a nonnegative descriptor. An embedded null byte fails with −22 and a path longer than 4,095 bytes fails with −36. |
-| `fs.read(fd, dst)` | Reads once from an `i32` descriptor into an `&mut [u8]`, retrying interrupted reads. Returns the byte count, which may be shorter than the destination. End of file and an empty destination both return zero. |
-| `fs.close(fd)` | Closes an `i32` descriptor once. Returns zero on success and never retries. |
+| `fs.open(path)` | Opens a file for reading. |
+| `fs.create(path)` | Creates a new file for writing. Fails if the path already exists. |
+| `fs.append(path)` | Opens a file for appending or creates it if absent. Refuses a symbolic link in the final path component. |
+| `fs.read(fd, dst)` | Reads once into an `&mut [u8]`, retrying interrupted reads. Returns the byte count, which may be shorter than the destination. End of file and an empty destination both return zero. |
+| `fs.write(fd, data)` | Writes once from an `&[u8]`, retrying interrupted writes. Returns the byte count, which may be shorter than the slice. An empty slice returns zero. |
+| `fs.write_all(fd, data)` | Writes the entire `&[u8]` slice. Returns its length on success or the first negative error, even after a partial write. Zero progress with bytes remaining returns −5. |
+| `fs.copy(src, dst, buffer)` | Streams bytes until end of file using an `&mut [u8]` buffer. Returns zero on success, −22 for an empty buffer or the first read or write error. Leaves both descriptors open. |
+| `fs.close(fd)` | Closes the descriptor once. Returns zero on success and never retries. |
 
-The caller closes each successfully opened descriptor. A common pattern
-is to pass `env.arg(1)` to `fs.open` after checking the argument count,
-read into `&mut buffer[..]` and write only `&buffer[..n]` when the read
-returns a positive count `n`.
+The compiler embeds the [Rakit implementations](../std/fs.rakit) of
+`fs.write_all` and `fs.copy`. The caller must use distinct source and
+destination files for `fs.copy` and close each descriptor it opens. This example takes a source path and
+a new destination path. It schedules each close immediately after checking
+the descriptor, so the source also closes if creating the destination fails.
+
+```rakit
+import std.env
+import std.fs
+
+fn main() -> i32 {
+    if env.arg_count() != 3 { return 2 }
+    let src = fs.open(env.arg(1))
+    if src < 0 { return 1 }
+    defer fs.close(src)
+    let dst = fs.create(env.arg(2))
+    if dst < 0 { return 1 }
+    defer fs.close(dst)
+    var buffer: [u8; 4096] = [0; 4096]
+    if fs.copy(src, dst, &mut buffer[..]) < 0 { return 1 }
+    return 0
+}
+```
+
+The example ignores close errors. Call `fs.close` explicitly if the program
+needs to check its result. A write or copy error can leave partial output.
 
 ### Operators and failure behavior
 
@@ -520,7 +581,7 @@ total stack use and no stable external calling convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.6.
+**Draft only.** These features remain outside compiler 0.0.7.
 
 Dynamic allocation would require an explicit allocator, a fallible result and
 destruction rules for every path out of a scope.
