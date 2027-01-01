@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.10** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.11** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,14 +46,72 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.10
+## What's new in 0.0.11
 
-Rakit now supports ten compound assignment operators. You can also
-inspect the abstract syntax tree (AST) of a source file, including its
-function bodies. The [parser written in Rakit](examples/lexer/syntax.rakit)
-stores this tree and uses it for both the outline and the AST listing.
+### Loop over an integer range
 
-### Count bytes in a stream
+Use `for i in 0..samples.len` to visit each valid index. This program
+prints `42`.
+
+```rakit
+fn main() -> i32 {
+    let samples = [10, 13, 19]
+    var total = 0
+    for i in 0..samples.len {
+        total += samples[i]
+    }
+    io.println(total)
+    return 0
+}
+```
+
+A [range loop](docs/language-v0.1.md#range-loops) evaluates its bounds
+once, from left to right. The counter starts at the lower bound and stops
+before the upper bound. Use `continue` to advance or `break` to exit.
+Both run any deferred calls for the scopes they leave.
+
+**Upgrading from 0.0.10** · Rename identifiers called `for` or `in`.
+Both words are now reserved.
+
+### List module dependencies
+
+Use `--emit deps` to see which modules a program needs. For example,
+the [telemetry program](examples/telemetry/main.rakit) imports a sensor
+module that uses the standard math library.
+
+```sh
+./bin/rakitc --emit deps examples/telemetry/main.rakit
+```
+
+```text
+std.math
+sensors/scale.rakit
+```
+
+Each dependency appears once, before its importers. Local paths start
+at the entry file's directory. The listing omits the entry file itself.
+
+The [standalone dependency tool](examples/lexer/deps.rakit) is written in
+Rakit. It uses [`fs.open_child`](docs/language-v0.1.md#opening-a-child-by-name)
+to open each path component relative to a directory descriptor. Run it
+on the same example, then compare both tools on `deps` itself.
+
+```sh
+./bin/rakitc examples/lexer/deps.rakit -o deps
+./deps examples/telemetry/main.rakit
+demo=$(mktemp -d)
+./bin/rakitc --emit deps examples/lexer/deps.rakit -o "$demo/rust.txt"
+./deps examples/lexer/deps.rakit > "$demo/rakit.txt"
+diff -u "$demo/rust.txt" "$demo/rakit.txt"
+```
+
+An empty diff means the two listings match. The standalone tool parses
+up to 256 modules, refuses symbolic links below the entry directory and
+leaves name resolution to the Rust compiler. See the
+[dependency limits](docs/compiler.md#list-module-dependencies). Use
+`rakitc --check` to check types and borrows.
+
+## Count bytes in a stream
 
 The [frequency counter](examples/freq.rakit) reads a stream in 4 KiB
 chunks. For each input byte it increments one of 256 counters with
@@ -83,7 +141,7 @@ destination once and saves its value before evaluating the right operand.
 The ordinary overflow, division and shift checks apply. See
 [compound assignment](docs/language-v0.1.md#compound-assignment) for details.
 
-### Inspect the syntax tree
+## Inspect the syntax tree
 
 ```sh
 ./bin/rakitc --emit ast examples/hello.rakit
@@ -494,7 +552,7 @@ source. The compiler provides the low-level file and process operations.
 | [`std.ascii`](std/ascii.rakit) | `LF`, `SPACE`, `is_alpha`, `is_digit`, `is_space`, `to_lower`, `to_upper` and decimal `parse_u32` |
 | [`std.bytes`](std/bytes.rakit) | `find`, `count`, `equal` and `fill` on byte slices |
 | [`std.env`](docs/language-v0.1.md#process-arguments) | `arg_count` and `arg` for command-line arguments |
-| [`std.fs`](docs/language-v0.1.md#file-input-and-output) | `open`, `create`, `append`, `read`, `write`, `close` and two [Rakit helpers](std/fs.rakit), `write_all` and `copy` |
+| [`std.fs`](docs/language-v0.1.md#file-input-and-output) | `open`, `open_child`, `create`, `append`, `read`, `write`, `close` and two [Rakit helpers](std/fs.rakit), `write_all` and `copy` |
 | `std.io` | `read`, `write` and `write_err` for byte slices, `println` for shared byte slices and scalars. The `io` name also works without an import. |
 
 The [letter counter](examples/stdlib.rakit) uses a bit mask to count the
@@ -652,6 +710,7 @@ fn elapsed(start: u32, end: u32) -> u32 {
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
 | [freq.rakit](examples/freq.rakit) | Count byte frequencies with indexed compound assignment | 0 |
+| [lexer/deps.rakit](examples/lexer/deps.rakit) | Read a project and list its dependencies in load order | 0 on success, 1 for invalid input or imports, 2 for usage or storage limits |
 | [lexer/ast.rakit](examples/lexer/ast.rakit) | Parse a file and walk the retained syntax tree | 0 on success, 1 for invalid input, 2 for capacity limits |
 | [lexer/outline.rakit](examples/lexer/outline.rakit) | Parse a single file and list declarations in source order | 0 on success, 1 for invalid syntax or input, 2 for capacity limits |
 | [lexer/main.rakit](examples/lexer/main.rakit) | Scan UTF-8 input and list tokens with byte ranges | 0 on success, 1 for invalid source, 2 for capacity limits |
@@ -682,6 +741,7 @@ rakitc [OPTIONS] <FILE.rakit>
 | --- | --- |
 | `--check` | Validate types, control flow, moves and borrows without writing a file |
 | `--emit tokens` | List byte ranges, kinds and spelling for the entry file without parsing or loading imports |
+| `--emit deps` | List each imported module once in dependency order, excluding the entry file |
 | `--emit outline` | Parse the file and its imports, then list declarations from the entry file in source order |
 | `--emit ast` | Print the entry file's syntax tree after parsing and import resolution |
 | `--emit layout` | Print struct sizes, alignment and byte offsets in declaration order |
@@ -725,7 +785,7 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.10 supports multi-file programs with integer and boolean values,
+Version 0.0.11 supports multi-file programs with integer and boolean values,
 compile-time constants, mutable locals, fixed arrays of scalars or structs, scoped
 references, borrowed slices, functions, recursion, branches, loops,
 deferred calls, command-line arguments, standard streams and file I/O.

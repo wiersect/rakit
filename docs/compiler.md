@@ -1,11 +1,12 @@
-# Inside rakitc 0.0.10
+# Inside rakitc 0.0.11
 
 The Rust bootstrap compiler builds a Rakit entry file and its imports into
-one Linux x86-64 program. The [library](../src/lib.rs) exposes five entry points.
+one Linux x86-64 program. The [library](../src/lib.rs) exposes six entry points.
 
 | Entry point | Imports | Result |
 | --- | --- | --- |
 | `token_listing(&str)` | None | A text listing of tokens or a `Diagnostic` |
+| `dependencies_file(path)` | Standard and local modules | A dependency listing in load order or an error string |
 | `outline_file(path)` | Standard and local modules | A source-ordered declaration listing or an error string |
 | `ast_file(path)` | Standard and local modules | An indented syntax tree for the entry file or an error string |
 | `compile(&str)` | Embedded standard modules | A checked `Program` or a `Diagnostic` |
@@ -120,11 +121,54 @@ visits each node before its children. It loops over siblings so the number
 of statements in a block does not increase the call depth. A syntax error
 produces a byte offset on standard error and no partial tree.
 
-Both Rakit tools check the shape of imports without opening other files.
-They leave name resolution, duplicate declarations, literal widths,
-call signatures and type rules to the bootstrap compiler. The
-[comparison tests](../tests/lexer_parity.rs) check token listings,
-declaration outlines and syntax trees for every example and standard module.
+The parser retains import nodes at the start of the module. The standalone
+outline and AST tools skip these nodes and read only the entry source.
+The dependency tool uses their token ranges to recover paths and aliases.
+All three tools leave name resolution, duplicate declarations, literal
+widths, call signatures and type rules to the bootstrap compiler. The
+[comparison tests](../tests/lexer_parity.rs) check token listings, declaration
+outlines, syntax trees and dependencies for every example and standard module.
+
+## List module dependencies
+
+`rakitc --emit deps` runs the regular loader and resolver. The loader
+visits imports in source order and records a module after its dependencies
+have loaded successfully. Cached modules already have a line in the list.
+The listing omits the entry file and uses original module names regardless
+of aliases. Standard modules keep dotted names such as `std.math`.
+Local modules use paths such as `sensors/scale.rakit` relative to the entry
+directory. A file with no imports produces an empty listing. This mode
+needs neither a `main` function nor a native toolchain. Type and borrow
+checks run separately with `--check`.
+
+The [Rakit dependency tool](../examples/lexer/deps.rakit) takes an entry
+path on the command line. It opens the parent directory once, then looks
+up the entry filename and each component of an import with `fs.open_child`.
+This rejects symbolic links below the entry directory. The Rust loader
+allows links whose targets stay inside the entry directory.
+
+The tool parses one local file at a time. It stores each distinct path
+once in a [module graph](../examples/lexer/graph.rakit) and records the
+imports of each file in source order. All seven current standard modules
+are leaves, so the tool can recognize their names without opening their
+sources. After discovery, a depth-first traversal builds the output order.
+A visit to an active module reports a cycle. A completed module stores its
+subtree depth so a longer chain through a shared dependency still counts
+toward the nesting limit. Output begins only after traversal succeeds.
+
+| Standalone `deps` limit | Maximum |
+| --- | --- |
+| Source per file | 65,536 bytes and 8,192 tokens |
+| Modules including the entry and standard modules | 256 |
+| Imports across all files | 4,096 |
+| Single normalized import path | 4,095 bytes |
+| Stored paths including the entry filename | 65,536 bytes |
+| Import chain including the entry | 64 modules |
+
+The tool exits with 1 on input, syntax or import errors, including cycles
+and excessive nesting. It exits with 2 for incorrect usage or exhausted
+storage. The Rust loader shares the depth limit and allocates its module
+tables dynamically.
 
 ## Loading and resolving imports
 
@@ -178,8 +222,8 @@ The checker collects signatures before checking bodies, so functions can
 call one another in any order. It checks each initializer before introducing
 the binding into its scope. Every function must return a scalar on all
 paths. A `return`, `break` or `continue` ends the current path. The checker
-rejects unreachable statements and treats a `while` body as potentially
-skipped.
+rejects unreachable statements and treats both `while` and `for` bodies
+as potentially skipped.
 
 ### Compile-time constants and runtime casts
 
@@ -366,20 +410,28 @@ any calls and bounds checks in its index. It saves the old value before
 evaluating the right operand. The ordinary binary instruction applies the
 target type's checks, then a single store or copy updates the destination.
 For example, `rakitc --emit ir examples/freq.rakit` shows the counter address
-in `%19`. The load and store both use that same address.
+in `%18`. The load and store both use that same address.
 
 ```text
-%19: &mut u64 = index_checked %1, %18
-%20: u64 = load %19
-%21: u64 = const 1
-%22: u64 = Add %20, %21
-store %22 -> %19
+%18: &mut u64 = index_checked %1, %17
+%19: u64 = load %18
+%20: u64 = const 1
+%21: u64 = Add %19, %20
+store %21 -> %18
 ```
 
 IR labels are local to each function. An `if_false` instruction skips the
 true branch or exits a loop. The checker tracks the innermost loop's
-condition and exit labels for `continue` and `break`. Slots are allocated
-once per function call and reused across iterations.
+targets for `continue` and `break`. Slots are allocated once per function
+call and reused across iterations.
+
+For `for i in start..end`, the checker evaluates the lower bound and
+copies it into a fresh counter slot before evaluating the upper bound.
+It binds `i` as an immutable name in the body. Both bounds run once,
+before the first `i < end` test. Fallthrough and `continue` advance the
+counter by one before the next test. The strict comparison guarantees
+the increment fits even when the upper bound is the type's maximum.
+An empty range jumps straight to the exit.
 
 The parser represents `else if` as one nested conditional in the preceding
 `else` block. It follows the same scope, move and cleanup rules as an
@@ -423,9 +475,10 @@ a snapshot in a separate slot. Reference arguments keep their addresses.
 The checker remembers the number of pending calls on entry to each block
 and loop. Fallthrough emits the block's calls in reverse order. A `break`
 or `continue` runs calls registered since the current iteration began,
-then branches to the loop exit or condition. A `return` with pending calls
-first copies the scalar result into a dedicated slot. It runs all pending
-calls before returning the saved value.
+then branches to the appropriate target. A `break` exits the loop and
+a `continue` reaches the `while` condition or the `for` increment.
+A `return` with pending calls first copies the scalar result into a
+dedicated slot. It runs all pending calls before returning the saved value.
 
 The checker builds these early-exit paths after the main body of the
 function. Jumps to the same destination reuse the portion of the path
@@ -603,6 +656,7 @@ the result and closes each descriptor it opens.
 | Call | Behavior |
 | --- | --- |
 | `fs.open(path)` | Open a shared byte slice as a read-only path. Return a nonnegative descriptor on success. |
+| `fs.open_child(dir, name)` | Open a single regular file or directory for reading relative to a directory descriptor. |
 | `fs.create(path)` | Create a new file for writing. Return a negative error when the path already exists. |
 | `fs.append(path)` | Create or append to a file. Reject a symbolic link at the final path component. |
 | `fs.write(fd, data)` | Return the result of one successful write, including a short count, or a negative error. |
@@ -619,6 +673,13 @@ from `OpenMode`. Creation uses `O_WRONLY | O_CREAT | O_EXCL`. Append uses
 releases its stack buffer before returning. File reads and
 standard input share the same read loop. Only `io.read` converts a
 negative result to exit status 107.
+
+The [child lookup helper](../src/backend/open_child.asm) rejects negative
+directory descriptors, empty names, `.`, `..`, slashes, NUL bytes and names
+over 4,095 bytes. It calls `openat` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`
+and reuses the path buffer for `fstat`. Nonblocking mode prevents a FIFO
+from waiting for a writer. If the type check fails, the helper closes the
+child descriptor and leaves the caller's directory open.
 
 The [single-write helper](../src/backend/file_write.asm) retries an
 interrupted write and returns zero immediately for an empty slice.
@@ -796,16 +857,19 @@ values inside Rakit before reducing the outcome to a small exit code.
 | [Constant tests](../tests/constants.rs) | Dependency order, cycles, width limits and compile-time failures |
 | [Cast tests](../tests/casts.rs) | All 64 integer type pairs, boundary values, traps and single evaluation |
 | [Module tests](../tests/modules.rs) | Import resolution, aliases, visibility, cycles and diagnostic locations |
+| [Dependency tests](../tests/dependencies.rs) | Traversal order, shared imports, cycles, depth, storage limits and output on failure |
+| [Range loops](../tests/ranges.rs) | All integer widths, evaluation order, scope, nested loops and cleanup on early exits |
 | [Slice tests](../tests/slices.rs) | Repeated arrays, range checks, nested borrows and register limits |
 | [Struct array tests](../tests/struct_arrays.rs) | Padded and packed strides, field borrows, moves, indexed replacement and frame limits |
 | [Logical expressions](../tests/logical.rs) | Operand order, side effects, skipped traps, constant checks and cleanup in conditional chains |
 | [Outline tests](../tests/outline.rs) | Source ordering, UTF-8 byte ranges, module boundaries and diagnostics without a native toolchain |
 | [Compound assignments](../tests/updates.rs) | Integer widths, target evaluation order, aliasing, bounds and arithmetic traps |
 | [Syntax trees](../tests/ast.rs) | Source order, precedence, aliases, typed bindings, nested expressions and failed output replacement |
-| [Frontend comparison](../tests/lexer_parity.rs) | Match tokens, declarations and tree listings in both implementations and exercise malformed input, nesting and capacity limits |
+| [Frontend comparison](../tests/lexer_parity.rs) | Match tokens, declarations, trees and dependencies in both implementations and exercise malformed input, nesting and capacity limits |
 | [Stream tests](../tests/streams.rs) | Binary data, partial reads, EOF, empty buffers and descriptor failures |
 | [Process tests](../tests/process.rs) | Byte literals, argument indexing, non-UTF-8 arguments and standard error |
 | [File tests](../tests/files.rs) | Binary file reads, path validation, descriptor errors and short reads |
+| [Directory-relative reads](../tests/open_child.rs) | Component validation, descriptor ownership, symlinks and special files |
 | [File output tests](../tests/file_output.rs) | Exclusive creation, append, copy, rejected paths and error handling |
 | [Deferred call tests](../tests/defer.rs) | Capture order, borrows, loop exits, traps and shared cleanup paths |
 | [Example tool tests](../tests/tools.rs) | Stream processing, decimal parsing, copying files and appending logs |
@@ -814,13 +878,14 @@ values inside Rakit before reducing the outcome to a small exit code.
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.10 includes a
-   standalone [lexer](../examples/lexer/scan.rakit) and
-   [parser](../examples/lexer/syntax.rakit) written in Rakit. They can
-   build and traverse syntax trees for their own sources. The compiler
-   uses the Rust versions.
-2. **Stage 1, planned.** Support larger inputs and multiple files in the
-   Rakit frontend. Implement name resolution,
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.11 includes a
+   standalone [lexer](../examples/lexer/scan.rakit),
+   [parser](../examples/lexer/syntax.rakit) and
+   [dependency tool](../examples/lexer/deps.rakit) written in Rakit.
+   They can parse their own source files and list their transitive imports.
+   The compiler uses the Rust implementations.
+2. **Stage 1, planned.** Support larger inputs and retain declarations
+   across modules in the Rakit frontend. Implement name resolution,
    type checking, IR generation and the backend in Rakit. Build that
    compiler with Stage 0 and run the same accepted and rejected programs
    through both compilers.

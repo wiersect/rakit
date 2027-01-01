@@ -1,0 +1,147 @@
+import scan
+import std.bytes
+
+// A module owns a range of path bytes and a range of outgoing edges.
+// depth is zero before traversal, -1 on the active path and positive once
+// every dependency has been visited.
+pub struct Module {
+    start: i32,
+    end: i32,
+    first: i32,
+    limit: i32,
+    depth: i32,
+    standard: bool,
+}
+
+// Alias offsets refer to the source of the importing module. They are used
+// only to detect duplicates before its source buffer is reused.
+pub struct Edge {
+    target: i32,
+    start: i32,
+    end: i32,
+}
+
+pub struct State {
+    total: i32,
+    used: i32,
+    edges: i32,
+    current: i32,
+    first: i32,
+    limit: i32,
+}
+
+fn standard(path: &[u8]) -> bool {
+    return bytes.equal(path, "std.math") || bytes.equal(path, "std.ascii")
+        || bytes.equal(path, "std.bits") || bytes.equal(path, "std.bytes")
+        || bytes.equal(path, "std.fs") || bytes.equal(path, "std.env")
+        || bytes.equal(path, "std.io")
+}
+
+// Intern the normalized path, sharing a single module across importers.
+// Local names include their extension. Standard names keep their dots.
+pub fn intern(s: &mut State, modules: &mut [Module; 256], names: &mut [u8; 65536],
+              path: &[u8], embedded: bool) -> i32 {
+    for i in 0..s.total {
+        let a = modules[i].start
+        let b = modules[i].end
+        if bytes.equal(&names[a..b], path) { return i }
+    }
+    if s.total == modules.len || path.len > names.len - s.used {
+        io.write_err("Module or path storage exhausted\n")
+        return -2
+    }
+    let id = s.total
+    modules[id].standard = embedded
+    modules[id].start = s.used
+    for i in 0..path.len { names[s.used + i] = path[i] }
+    s.used += path.len
+    modules[id].end = s.used
+    s.total += 1
+    return id
+}
+
+fn fail(message: &[u8]) -> i32 {
+    io.write_err(message)
+    return 1
+}
+
+// The parser has validated the import grammar. Read the original tokens
+// rather than splitting source text, so comments and whitespace are harmless.
+pub fn connect(s: &mut State, modules: &mut [Module; 256], edges: &mut [Edge; 4096],
+               names: &mut [u8; 65536], source: &[u8; 65536], tokens: &[scan.Token; 8192]) -> i32 {
+    let first = s.first + 1
+    var stop = s.limit
+    if stop - first >= 3 && tokens[stop - 2].kind == scan.KEYWORD {
+        stop -= 2
+    }
+    let alias_start = tokens[s.limit - 1].start
+    let alias_end = tokens[s.limit - 1].end
+    let alias = &source[alias_start..alias_end]
+    let embedded = bytes.equal(&source[tokens[first].start..tokens[first].end], "std")
+    var path: [u8; 4096] = [0; 4096]
+    var length = 0
+    for j in first..stop {
+        if tokens[j].end - tokens[j].start > 4095 - length {
+            io.write_err("Module path exceeds 4095 bytes\n")
+            return 2
+        }
+        for i in tokens[j].start..tokens[j].end {
+            path[length] = source[i]
+            if !embedded && source[i] == 46 { path[length] = 47 }
+            length += 1
+        }
+    }
+    if embedded {
+        if !standard(&path[..length]) { return fail("Unknown standard module\n") }
+    } else {
+        let extension = ".rakit"
+        if length + extension.len > 4095 {
+            io.write_err("Module path exceeds 4095 bytes\n")
+            return 2
+        }
+        for i in 0..extension.len { path[length + i] = extension[i] }
+        length += extension.len
+    }
+    if bytes.equal(alias, "add") || bytes.equal(alias, "sub") || bytes.equal(alias, "mul")
+        || (bytes.equal(alias, "io") && !bytes.equal(&path[..length], "std.io")) {
+        return fail("Module alias conflicts with a built-in name\n")
+    }
+    let id = intern(s, modules, names, &path[..length], embedded)
+    if id < 0 { return -id }
+    for i in modules[s.current].first..s.edges {
+        if edges[i].target == id { return fail("Duplicate import\n") }
+        if bytes.equal(alias, &source[edges[i].start..edges[i].end]) {
+            return fail("Duplicate module alias\n")
+        }
+    }
+    if s.edges == edges.len {
+        io.write_err("Import table exhausted\n")
+        return 2
+    }
+    edges[s.edges] = Edge { target: id, start: alias_start, end: alias_end }
+    s.edges += 1
+    return 0
+}
+
+// Only the compact graph is live during recursion. Cache subtree depth so
+// that a shared dependency reached by a longer path still counts in full.
+pub fn visit(modules: &mut [Module; 256], edges: &[Edge; 4096], order: &mut [i32; 256],
+             used: &mut i32, id: i32, level: i32) -> i32 {
+    let depth = modules[id].depth
+    if depth < 0 { return fail("Import cycle\n") }
+    if level > 64 || level + depth - 1 > 64 { return fail("Import nesting exceeds 64 modules\n") }
+    if depth > 0 { return 0 }
+    modules[id].depth = -1
+    var height = 1
+    for i in modules[id].first..modules[id].limit {
+        let child = edges[i].target
+        if visit(modules, edges, order, used, child, level + 1) != 0 { return 1 }
+        if modules[child].depth >= height { height = modules[child].depth + 1 }
+    }
+    modules[id].depth = height
+    if id != 0 {
+        order[*used] = id
+        *used += 1
+    }
+    return 0
+}

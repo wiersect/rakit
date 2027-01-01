@@ -52,13 +52,11 @@ fn label(src: &[u8], tokens: &[scan.Token; 8192], id: i32, node: &tree.Node) -> 
         io.write("binary ")
     }
 
-    var i = id
-    while i < node.end {
+    for i in id..node.end {
         if i > id && needs_space(src[tokens[i - 1].start], src[tokens[i].start]) {
             io.write(" ")
         }
         io.write(&src[tokens[i].start..tokens[i].end])
-        i += 1
     }
     return 0
 }
@@ -67,11 +65,11 @@ fn label(src: &[u8], tokens: &[scan.Token; 8192], id: i32, node: &tree.Node) -> 
 pub fn children(src: &[u8], tokens: &[scan.Token; 8192], nodes: &[tree.Node; 8193], parent: i32, depth: i32) -> i32 {
     var id = nodes[parent].first
     while id >= 0 {
-        var i = 0
-        while i < depth {
-            io.write("  ")
-            i += 1
+        if nodes[id].kind == tree.IMPORT {
+            id = nodes[id].next
+            continue
         }
+        for i in 0..depth { io.write("  ") }
         label(src, tokens, id, &nodes[id])
         io.write("\n")
         if nodes[id].first >= 0 {

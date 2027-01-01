@@ -32,6 +32,7 @@ pub const SLICE_BOTH: u8 = 18
 pub const CAST: u8 = 19
 pub const UNARY: u8 = 20
 pub const BINARY: u8 = 21
+pub const IMPORT: u8 = 22
 
 // end is exclusive. An operator, name or keyword usually spans one token.
 pub fn start(nodes: &mut [Node; 8193], id: i32, kind: u8, end: i32) -> i32 {

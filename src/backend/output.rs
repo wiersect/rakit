@@ -30,6 +30,7 @@ pub(super) struct Output {
     writes: bool,
     file_writes: bool,
     opens: bool,
+    child_opens: bool,
     arguments: bool,
 }
 
@@ -45,6 +46,12 @@ impl Output {
         self.opens = true;
         writeln!(out, "    mov edi, {}", open_flags(mode)).unwrap();
         byte_io(out, "rakit_open", path, dst);
+    }
+
+    pub fn open_child(&mut self, out: &mut String, dir: usize, name: usize, dst: usize) {
+        self.child_opens = true;
+        writeln!(out, "    mov edi, [rbp - {dir}]").unwrap();
+        byte_io(out, "rakit_open_child", name, dst);
     }
 
     pub fn file_read(&mut self, out: &mut String, fd: usize, slice: usize, dst: usize) {
@@ -147,6 +154,9 @@ impl Output {
         }
         if self.opens {
             out.push_str(include_str!("open.asm"));
+        }
+        if self.child_opens {
+            out.push_str(include_str!("open_child.asm"));
         }
         if self.reads {
             out.push_str(include_str!("read.asm"));

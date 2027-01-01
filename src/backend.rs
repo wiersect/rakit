@@ -397,6 +397,9 @@ fn emit_function(
             }
             Inst::Arg(dst, index) => output.argument(out, offset(index), offset(dst)),
             Inst::Open(dst, path, mode) => output.open(out, mode, offset(path), offset(dst)),
+            Inst::OpenChild(dst, dir, name) => {
+                output.open_child(out, offset(dir), offset(name), offset(dst));
+            }
             Inst::FileRead(dst, fd, slice) => {
                 output.file_read(out, offset(fd), offset(slice), offset(dst));
             }

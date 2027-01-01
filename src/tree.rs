@@ -154,6 +154,12 @@ impl<'a> Tree<'a> {
                 self.expression(child, condition);
                 self.body(child, body);
             }
+            For(name, low, high, body) => {
+                self.line(depth, format_args!("for {}", name.text));
+                self.expression(child, low);
+                self.expression(child, high);
+                self.body(child, body);
+            }
             If(condition, yes, no) => {
                 self.line(depth, "if");
                 self.expression(child, condition);

@@ -236,6 +236,7 @@ pub enum StmtKind {
     Let(Name, Option<Type>, Expr),
     Var(Name, Option<Type>, Expr),
     While(Expr, Vec<Stmt>),
+    For(Name, Expr, Expr, Vec<Stmt>),
     Block(Vec<Stmt>),
     Assign(Expr, Expr),
     Update(Expr, Binary, Expr),

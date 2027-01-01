@@ -67,6 +67,7 @@ struct Loader {
     stack: Vec<String>,
     loaded: HashMap<String, Exports>,
     program: Module,
+    dependencies: Option<String>,
 }
 
 pub fn memory(source: &str) -> Result<Program> {
@@ -81,12 +82,22 @@ pub fn file(path: &Path) -> std::result::Result<Program, String> {
 }
 
 fn load_file(path: &Path) -> std::result::Result<Loader, String> {
+    load_entry(path, None)
+}
+
+pub fn dependencies(path: &Path) -> std::result::Result<String, String> {
+    let loader = load_entry(path, Some(String::new()))?;
+    Ok(loader.dependencies.unwrap())
+}
+
+fn load_entry(path: &Path, dependencies: Option<String>) -> std::result::Result<Loader, String> {
     let read_error = |e| format!("error: cannot read '{}': {e}", path.display());
     let source = std::fs::read_to_string(path).map_err(read_error)?;
     let entry = path.canonicalize().map_err(read_error)?;
     let mut loader = Loader {
         root: entry.parent().map(Path::to_path_buf),
         entry: Some(entry),
+        dependencies,
         ..Loader::default()
     };
     loader
@@ -223,6 +234,17 @@ impl Loader {
         self.program.structs.append(&mut module.structs);
         self.program.constants.append(&mut module.constants);
         self.program.functions.append(&mut module.functions);
+        // A module finishes after its imports. Cached visits never reach
+        // this point, so shared dependencies appear exactly once.
+        if let Some(list) = &mut self.dependencies {
+            if name.starts_with("std.") {
+                list.push_str(name);
+                list.push('\n');
+            } else if !name.is_empty() {
+                list.push_str(&name.replace('.', "/"));
+                list.push_str(".rakit\n");
+            }
+        }
         self.loaded.insert(name.to_owned(), exports);
         self.stack.pop();
         Ok(())

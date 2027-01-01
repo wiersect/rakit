@@ -59,6 +59,8 @@ pub const EQUALITY: u8 = 154
 pub const RELATION: u8 = 155
 pub const SHIFT: u8 = 156
 pub const UPDATE: u8 = 157
+pub const FOR: u8 = 158
+pub const IN: u8 = 159
 
 fn keyword(word: &[u8]) -> u8 {
     if bytes.equal(word, "import") { return IMPORT }
@@ -74,6 +76,8 @@ fn keyword(word: &[u8]) -> u8 {
     if bytes.equal(word, "defer") { return DEFER }
     if bytes.equal(word, "if") { return IF }
     if bytes.equal(word, "else") { return ELSE }
+    if bytes.equal(word, "for") { return FOR }
+    if bytes.equal(word, "in") { return IN }
     if bytes.equal(word, "while") { return WHILE }
     if bytes.equal(word, "break") || bytes.equal(word, "continue") { return LOOP_EXIT }
     if bytes.equal(word, "return") { return RETURN }

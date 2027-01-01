@@ -34,13 +34,16 @@ fn name(k: &[u8], p: &mut Cursor) -> bool {
     return true
 }
 
-fn imports(k: &[u8], p: &mut Cursor) -> bool {
+fn imports(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193]) -> bool {
     while take(k, p, t.IMPORT) {
+        let id = p.pos - 1
         if !name(k, p) { return false }
         while take(k, p, t.DOT) {
             if !name(k, p) { return false }
         }
         if take(k, p, t.AS) && !name(k, p) { return false }
+        tree.start(nodes, id, tree.IMPORT, p.pos)
+        tree.append(nodes, tree.MODULE, id)
         take(k, p, t.SEMI)
     }
     return true
@@ -331,6 +334,15 @@ fn block(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32, pa
         let id = p.pos
         if take(k, p, t.IF) {
             if !conditional(k, p, nodes, depth + 1, parent) { return false }
+        } else if take(k, p, t.FOR) {
+            if !name(k, p) { return false }
+            tree.start(nodes, id, tree.HEADER, p.pos)
+            tree.append(nodes, parent, id)
+            if !take(k, p, t.IN) || !expression(k, p, nodes, 0, 1) { return false }
+            tree.append(nodes, id, p.root)
+            if !take(k, p, t.RANGE) || !expression(k, p, nodes, 0, 1) { return false }
+            tree.append(nodes, id, p.root)
+            if !block(k, p, nodes, depth + 1, id) { return false }
         } else if take(k, p, t.WHILE) {
             tree.start(nodes, id, tree.HEADER, p.pos)
             tree.append(nodes, parent, id)
@@ -393,7 +405,7 @@ fn declaration(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], id: i32)
 
 // The caller supplies a fresh table with all child and sibling links set to -1.
 pub fn parse(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193]) -> bool {
-    if !imports(k, p) { return false }
+    if !imports(k, p, nodes) { return false }
     while p.pos < k.len {
         let id = p.pos
         if !declaration(k, p, nodes, id) { return false }

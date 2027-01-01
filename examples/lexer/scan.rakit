@@ -23,7 +23,7 @@ fn starts_name(b: u8) -> bool {
 
 fn word_kind(word: &[u8]) -> u8 {
     // Each entry ends in a space, including the last one.
-    let words = "import pub const as fn struct let var mut defer return if else while break continue true false bool i8 u8 i16 u16 i32 u32 i64 u64 "
+    let words = "import pub const as fn struct let var mut defer return if else while for in break continue true false bool i8 u8 i16 u16 i32 u32 i64 u64 "
     var start = 0
     while start < words.len {
         let end = start + bytes.find(&words[start..], ascii.SPACE)

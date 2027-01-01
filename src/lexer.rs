@@ -71,9 +71,9 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 }
                 match &source[start..i] {
                     "import" | "pub" | "const" | "as" | "fn" | "struct" | "let" | "var" | "mut"
-                    | "defer" | "return" | "if" | "else" | "while" | "break" | "continue"
-                    | "true" | "false" | "bool" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32"
-                    | "i64" | "u64" => Kind::Keyword,
+                    | "defer" | "return" | "if" | "else" | "while" | "for" | "in" | "break"
+                    | "continue" | "true" | "false" | "bool" | "i8" | "u8" | "i16" | "u16"
+                    | "i32" | "u32" | "i64" | "u64" => Kind::Keyword,
                     _ => Kind::Name,
                 }
             }
@@ -180,6 +180,15 @@ mod tests {
         assert_eq!(tokens[0].kind, Kind::Keyword);
         assert!(tokens[1..4].iter().all(|t| t.kind == Kind::Name));
         assert_eq!(tokens[4].kind, Kind::Text);
+    }
+
+    #[test]
+    fn range_loop_keywords_do_not_split_names() {
+        let tokens = lex("for index in before..inside").unwrap();
+        let kinds: Vec<_> = tokens.iter().map(|t| t.kind).collect();
+        use Kind::*;
+        assert_eq!(kinds, [Keyword, Name, Keyword, Name, Symbol, Name, Eof]);
+        assert_eq!(tokens[4].text, "..");
     }
 
     #[test]

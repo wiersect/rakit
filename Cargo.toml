@@ -1,6 +1,6 @@
 [package]
 name = "rakitc"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2021"
 rust-version = "1.74"
 description = "The Rust bootstrap compiler for the Rakit programming language"

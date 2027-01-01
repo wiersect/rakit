@@ -41,3 +41,5 @@
 /ast
 /examples/freq
 /freq
+/examples/lexer/deps
+/deps

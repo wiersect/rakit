@@ -148,6 +148,12 @@ impl Scope<'_> {
                 self.expression(cond)?;
                 self.block(body)?;
             }
+            StmtKind::For(name, low, high, body) => {
+                self.expression(low)?;
+                self.expression(high)?;
+                self.local(name)?;
+                self.block(body)?;
+            }
             StmtKind::Block(body) => self.block(body)?,
             StmtKind::Assign(target, value) | StmtKind::Update(target, _, value) => {
                 self.expression(target)?;

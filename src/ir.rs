@@ -42,6 +42,7 @@ pub enum Inst {
     ArgCount(Slot),
     Arg(Slot, Slot),
     Open(Slot, Slot, OpenMode),
+    OpenChild(Slot, Slot, Slot),
     FileWrite(Slot, Slot, Slot),
     FileRead(Slot, Slot, Slot),
     Close(Slot, Slot),
@@ -157,6 +158,9 @@ impl std::fmt::Display for Function {
                         OpenMode::Append => "append",
                     };
                     writeln!(f, "  %{dst}: i32 = fs.{name} %{path}")?
+                }
+                OpenChild(dst, dir, name) => {
+                    writeln!(f, "  %{dst}: i32 = fs.open_child %{dir}, %{name}")?
                 }
                 FileWrite(dst, fd, buf) => writeln!(f, "  %{dst}: i32 = fs.write %{fd}, %{buf}")?,
                 FileRead(dst, fd, buf) => writeln!(f, "  %{dst}: i32 = fs.read %{fd}, %{buf}")?,

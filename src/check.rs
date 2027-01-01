@@ -97,7 +97,7 @@ pub fn lower(
 
 #[derive(Clone, Copy)]
 struct Loop {
-    start: Label,
+    continue_to: Label,
     end: Label,
     defer_base: usize,
 }
@@ -248,7 +248,7 @@ impl<'a> Checker<'a> {
                     let value = self.expr(condition, Some(Type::Bool))?;
                     self.ir.body.push(Inst::JumpIfFalse(value, end));
                     self.loops.push(Loop {
-                        start,
+                        continue_to: start,
                         end,
                         defer_base: self.deferred.len(),
                     });
@@ -257,6 +257,9 @@ impl<'a> Checker<'a> {
                     }
                     self.loops.pop();
                     self.ir.body.push(Inst::Mark(end));
+                }
+                StmtKind::For(name, low, high, body) => {
+                    self.range_loop(name, low, high, body)?;
                 }
                 StmtKind::Break | StmtKind::Continue => {
                     let Some(&current) = self.loops.last() else {
@@ -268,7 +271,7 @@ impl<'a> Checker<'a> {
                     let target = if matches!(stmt.kind, StmtKind::Break) {
                         current.end
                     } else {
-                        current.start
+                        current.continue_to
                     };
                     self.exit_to(current.defer_base, target);
                     terminated = true;
@@ -281,6 +284,62 @@ impl<'a> Checker<'a> {
             self.moved.remove(name);
         }
         Ok(terminated)
+    }
+
+    fn range_loop(
+        &mut self,
+        name: &'a Name,
+        low: &Expr,
+        high: &Expr,
+        body: &'a [Stmt],
+    ) -> Result<()> {
+        let ty = self
+            .hint(low)
+            .or_else(|| self.hint(high))
+            .unwrap_or(Type::I32);
+        if !ty.integer() {
+            return Err(Diagnostic::new(
+                Span::new(low.span.start, high.span.end),
+                "for loop bounds must be integers",
+            ));
+        }
+        // Both endpoints run once before the first test. A bound may be
+        // an immutable binding, so the counter always needs its own slot.
+        let initial = self.expr(low, Some(ty))?;
+        let index = self.slot(ty);
+        self.ir.body.push(Inst::Copy(index, initial));
+        let limit = self.expr(high, Some(ty))?;
+        let one = self.constant(ty, 1);
+        let more = self.slot(Type::Bool);
+        let test = self.label();
+        let advance = self.label();
+        let end = self.label();
+        self.ir.body.push(Inst::Mark(test));
+        self.ir
+            .body
+            .push(Inst::Binary(more, Binary::Lt, index, limit));
+        self.ir.body.push(Inst::JumpIfFalse(more, end));
+
+        self.loops.push(Loop {
+            continue_to: advance,
+            end,
+            defer_base: self.deferred.len(),
+        });
+        self.scopes.push(HashMap::new());
+        self.bind(name, index, false)?;
+        self.block(body)?;
+        self.scopes.pop();
+        self.loops.pop();
+
+        // Both fallthrough and continue reach this point after cleanup.
+        // The strict comparison guarantees index + 1 fits even at MAX.
+        self.ir.body.push(Inst::Mark(advance));
+        self.ir
+            .body
+            .push(Inst::Binary(index, Binary::Add, index, one));
+        self.ir.body.push(Inst::Jump(test));
+        self.ir.body.push(Inst::Mark(end));
+        Ok(())
     }
 
     fn conditional(&mut self, condition: &Expr, yes: &'a [Stmt], no: &'a [Stmt]) -> Result<bool> {

@@ -32,6 +32,12 @@ const FUNCTIONS: &[Builtin] = &[
         lower: |dst, args| Inst::Open(dst, args[0], OpenMode::Read),
     },
     Builtin {
+        name: "std.fs.open_child",
+        params: &[Type::I32, BYTES],
+        result: Type::I32,
+        lower: |dst, args| Inst::OpenChild(dst, args[0], args[1]),
+    },
+    Builtin {
         name: "std.fs.create",
         params: &[BYTES],
         result: Type::I32,

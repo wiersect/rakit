@@ -361,6 +361,13 @@ impl<'s> Parser<'s, '_> {
             let kind = if self.take("while") {
                 let condition = self.expression()?;
                 StmtKind::While(condition, self.block(depth + 1)?)
+            } else if self.take("for") {
+                let name = self.name()?;
+                self.expect("in")?;
+                let low = self.expression()?;
+                self.expect("..")?;
+                let high = self.expression()?;
+                StmtKind::For(name, low, high, self.block(depth + 1)?)
             } else if self.current().text == "{" {
                 StmtKind::Block(self.block(depth + 1)?)
             } else if self.current().kind == Kind::Eof {
@@ -1835,6 +1842,43 @@ mod tests {
         let err = parse(&source).unwrap_err();
         assert!(err.message.contains("a function call after `defer`"));
         assert_eq!(err.span.start, "fn f() -> i32 { defer ".len());
+    }
+
+    #[test]
+    fn for_loop_bounds_are_separate_expressions_with_source_spans() {
+        let src =
+            "fn f() -> i32 { for index in low + 1..size(&xs[1..]) - 1 { continue } return 0 }";
+        let module = parse(src).unwrap();
+        let stmt = &module.functions[0].body[0];
+        let StmtKind::For(name, low, high, body) = &stmt.kind else {
+            panic!("expected a range loop")
+        };
+        assert_eq!(name.text, "index");
+        assert_eq!(&src[low.span.start..low.span.end], "low + 1");
+        assert_eq!(&src[high.span.start..high.span.end], "size(&xs[1..]) - 1");
+        assert!(matches!(body[0].kind, StmtKind::Continue));
+        assert_eq!(
+            &src[stmt.span.start..stmt.span.end],
+            "for index in low + 1..size(&xs[1..]) - 1 { continue }"
+        );
+    }
+
+    #[test]
+    fn for_loop_requires_a_name_two_endpoints_and_a_block() {
+        for stmt in [
+            "for in 1..2 {}",
+            "for var i in 1..2 {}",
+            "for i = 1..2 {}",
+            "for i in ..2 {}",
+            "for i in 1.. {}",
+            "for i in 1..=2 {}",
+            "for i in 1..2..3 {}",
+            "for i in xs {}",
+            "for i in 0..3 break",
+        ] {
+            let source = format!("fn f() -> i32 {{ {stmt} return 0 }}");
+            assert!(parse(&source).is_err(), "{stmt}");
+        }
     }
 
     #[test]

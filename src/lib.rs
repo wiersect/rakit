@@ -37,6 +37,13 @@ pub fn compile_file(path: impl AsRef<std::path::Path>) -> Result<Program, String
     modules::file(path.as_ref())
 }
 
+/// List imports once in dependency order, excluding the entry file.
+/// Local paths are relative to the entry directory. Standard modules
+/// keep their dotted names. No type checking or main function is required.
+pub fn dependencies_file(path: impl AsRef<std::path::Path>) -> Result<String, String> {
+    modules::dependencies(path.as_ref())
+}
+
 /// List top-level declarations in source order after parsing and resolving
 /// imports. A library file can be inspected without defining a main function.
 pub fn outline_file(path: impl AsRef<std::path::Path>) -> Result<String, String> {

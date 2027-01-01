@@ -15,11 +15,9 @@ fn print_entry(source: &[u8], tokens: &[scan.Token], start: i32) -> i32 {
     input.write_offset(tokens[last].start, false)
     io.write("..")
     input.write_offset(tokens[last].end, false)
-    var i = start
-    while i <= last {
+    for i in start..last + 1 {
         io.write(" ")
         io.write(&source[tokens[i].start..tokens[i].end])
-        i += 1
     }
     io.write("\n")
     return 0
@@ -38,6 +36,19 @@ fn report(p: &syntax.Cursor, tokens: &[scan.Token], end: i32) -> i32 {
     return 1
 }
 
+// Parse one module in caller-owned storage. Each call receives fresh nodes.
+pub fn parse(source: &[u8], tokens: &[scan.Token], nodes: &mut [tree.Node; 8193]) -> i32 {
+    var kinds: [u8; 8192] = [0; 8192]
+    for i in 0..tokens.len {
+        kinds[i] = tags.classify(source, &tokens[i])
+    }
+    var p = syntax.Cursor { pos: 0, height: 0, root: -1, limit: false }
+    if !syntax.parse(&kinds[..tokens.len], &mut p, nodes) {
+        return report(&p, tokens, source.len)
+    }
+    return 0
+}
+
 pub fn run(show_tree: bool) -> i32 {
     var buffer: [u8; 65536] = [0; 65536]
     let used = input.read(&mut buffer[..])
@@ -47,26 +58,18 @@ pub fn run(show_tree: bool) -> i32 {
     let count = input.tokenize(source, &mut tokens[..])
     if count < 0 { return -count }
 
-    var kinds: [u8; 8192] = [0; 8192]
-    var i = 0
-    while i < count {
-        kinds[i] = tags.classify(source, &tokens[i])
-        i += 1
-    }
-
     // The same parsed module supports both views. Do not emit partial
     // results when an input fails inside a declaration.
     var nodes = [tree.Node { kind: 0, end: 0, first: -1, last: -1, next: -1 }; 8193]
-    var p = syntax.Cursor { pos: 0, height: 0, root: -1, limit: false }
-    if !syntax.parse(&kinds[..count], &mut p, &mut nodes) {
-        return report(&p, &tokens[..count], used)
-    }
+    if parse(source, &tokens[..count], &mut nodes) != 0 { return 1 }
     if show_tree {
         return render.children(source, &tokens, &nodes, tree.MODULE, 0)
     }
     var entry = nodes[tree.MODULE].first
     while entry >= 0 {
-        print_entry(source, &tokens[..count], entry)
+        if nodes[entry].kind != tree.IMPORT {
+            print_entry(source, &tokens[..count], entry)
+        }
         entry = nodes[entry].next
     }
     return 0

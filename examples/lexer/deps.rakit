@@ -1,0 +1,142 @@
+import std.env
+import std.fs
+import std.bytes
+import input
+import frontend
+import graph
+import scan
+import tree
+
+// Walk relative to the entry directory. Each step opens just one component.
+// The caller retains the root descriptor across all module loads.
+fn open_module(root: i32, path: &[u8]) -> i32 {
+    var dir = root
+    var start = 0
+    for i in 0..path.len {
+        if path[i] != 47 { continue }
+        let next = fs.open_child(dir, &path[start..i])
+        if dir != root { fs.close(dir) }
+        if next < 0 { return next }
+        dir = next
+        start = i + 1
+    }
+    let file = fs.open_child(dir, &path[start..])
+    if dir != root { fs.close(dir) }
+    return file
+}
+
+fn read_module(root: i32, path: &[u8], buffer: &mut [u8]) -> i32 {
+    let file = open_module(root, path)
+    if file < 0 {
+        io.write_err("Cannot open module\n")
+        return -1
+    }
+    defer fs.close(file)
+    var used = 0
+    while used < buffer.len {
+        let n = fs.read(file, &mut buffer[used..])
+        if n < 0 {
+            io.write_err("Cannot read module\n")
+            return -1
+        }
+        if n == 0 { return used }
+        used += n
+    }
+    var extra: [u8; 1] = [0]
+    let more = fs.read(file, &mut extra[..])
+    if more < 0 {
+        io.write_err("Cannot read module\n")
+        return -1
+    }
+    if more > 0 {
+        io.write_err("Input exceeds 65536 bytes\n")
+        return -2
+    }
+    return used
+}
+
+// Parse one complete file at a time. Release its source, tokens and syntax
+// tree before loading the next module, regardless of dependency depth.
+fn load(root: i32, s: &mut graph.State, modules: &mut [graph.Module; 256],
+        edges: &mut [graph.Edge; 4096], names: &mut [u8; 65536]) -> i32 {
+    let id = s.current
+    var source: [u8; 65536] = [0; 65536]
+    let used = read_module(root, &names[modules[id].start..modules[id].end], &mut source[..])
+    if used < 0 { return -used }
+    var tokens = [scan.Token { start: 0, end: 0, kind: 0 }; 8192]
+    let count = input.tokenize(&source[..used], &mut tokens[..])
+    if count < 0 { return -count }
+    var nodes = [tree.Node { kind: 0, end: 0, first: -1, last: -1, next: -1 }; 8193]
+    if frontend.parse(&source[..used], &tokens[..count], &mut nodes) != 0 { return 1 }
+
+    modules[id].first = s.edges
+    var child = nodes[tree.MODULE].first
+    while child >= 0 && nodes[child].kind == tree.IMPORT {
+        s.first = child
+        s.limit = nodes[child].end
+        let result = graph.connect(s, modules, edges, names, &source, &tokens)
+        if result != 0 { return result }
+        child = nodes[child].next
+    }
+    modules[id].limit = s.edges
+    return 0
+}
+
+fn dependencies(root: i32, entry: &[u8]) -> i32 {
+    var s = graph.State { total: 0, used: 0, edges: 0, current: 0, first: 0, limit: 0 }
+    var modules = [graph.Module { start: 0, end: 0, first: 0, limit: 0, depth: 0, standard: false }; 256]
+    var edges = [graph.Edge { target: 0, start: 0, end: 0 }; 4096]
+    var names: [u8; 65536] = [0; 65536]
+    if graph.intern(&mut s, &mut modules, &mut names, entry, false) < 0 { return 2 }
+    // Discovery can grow the queue, so check its current length each time.
+    while s.current < s.total {
+        let id = s.current
+        if !modules[id].standard {
+            let result = load(root, &mut s, &mut modules, &mut edges, &mut names)
+            if result != 0 {
+                io.write_err("In ")
+                io.write_err(&names[modules[id].start..modules[id].end])
+                io.write_err("\n")
+                return result
+            }
+        }
+        s.current += 1
+    }
+
+    var order: [i32; 256] = [0; 256]
+    var count = 0
+    if graph.visit(&mut modules, &edges, &mut order, &mut count, 0, 1) != 0 { return 1 }
+    for i in 0..count {
+        let id = order[i]
+        io.println(&names[modules[id].start..modules[id].end])
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    if env.arg_count() != 2 {
+        io.write_err("Usage: deps entry.rakit\n")
+        return 2
+    }
+    let path = env.arg(1)
+    var split = 0
+    for i in 0..path.len {
+        if path[i] == 47 { split = i + 1 }
+    }
+    if path.len - split <= 6 || !bytes.equal(&path[path.len - 6..], ".rakit") {
+        io.write_err("Expected a .rakit file\n")
+        return 2
+    }
+    var root = -1
+    if split == 0 {
+        root = fs.open(".")
+    } else {
+        root = fs.open(&path[..split])
+    }
+    if root < 0 {
+        io.write_err("Cannot open entry directory\n")
+        return 1
+    }
+    defer fs.close(root)
+    return dependencies(root, &path[split..])
+}

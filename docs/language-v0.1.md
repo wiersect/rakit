@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.10** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.11** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -16,8 +16,9 @@ to the next line feed or end of file. A line break acts like a space.
 
 Rakit reserves all scalar type names as well as `import`, `as`, `pub`,
 `const`, `fn`, `struct`, `let`, `var`, `mut`, `defer`, `return`, `if`, `else`,
-`while`, `break`, `continue`, `true` and `false`. The word `packed` acts as a
-modifier before `struct` and remains available as a name elsewhere.
+`while`, `for`, `in`, `break`, `continue`, `true` and `false`. The word
+`packed` acts as a modifier before `struct` and remains available as a
+name elsewhere.
 
 A decimal integer uses one or more digits. A hexadecimal integer starts
 with `0x` or `0X` followed by one or more hexadecimal digits. Both forms
@@ -52,7 +53,8 @@ element     = scalar | qualified ;
 scalar      = integer | "bool" ;
 integer     = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" ;
 block       = "{", { statement }, "}" ;
-statement   = simple, [ ";" ] | block | "while", expression, block | conditional ;
+statement   = simple, [ ";" ] | block | conditional | "while", expression, block
+            | "for", name, "in", expression, "..", expression, block ;
 conditional = "if", expression, block, [ "else", ( block | conditional ) ] ;
 simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
             | target, assignment, expression | [ "defer" ], invocation
@@ -185,9 +187,11 @@ loop bodies require braces. An `if` chain tests its conditions in order,
 executes the first matching block and skips all remaining branches.
 An optional final `else` runs when every condition is false.
 
-A loop tests its condition before each iteration. Within
-the nearest enclosing loop, `break` exits and `continue` retests the
-condition. Both statements are invalid outside a loop.
+A `while` loop tests its condition before each iteration. A `for` loop
+visits an [integer range](#range-loops). Both `break` and `continue`
+apply to the nearest enclosing loop and are invalid outside a loop.
+`break` exits the loop. `continue` skips the rest of the body and
+retests the `while` condition or advances the `for` counter.
 
 A function cannot fall through its closing brace. The checker considers
 both arms of an `if`, treats an absent `else` as an empty block and assumes
@@ -195,6 +199,49 @@ every loop could run zero times. These rules apply even to literal
 conditions. Statements after an unconditional `return`, `break` or
 `continue` are unreachable and rejected. The same applies after a block
 or conditional for which no path falls through.
+
+### Range loops
+
+`for i in start..end { ... }` counts up by one from `start` and stops
+before `end`. Both bounds are required. A typed bound supplies the
+integer type for the other bound and the counter. If neither bound has
+a type, both default to `i32`. The bounds must match in width and
+signedness. For example, with `let limit: u8 = 255`, the loop
+`for i in 253..limit { io.println(i) }` prints `253` and `254`.
+The counter can reach the maximum value of its type without overflowing
+because the loop exits before incrementing that value.
+
+The loop evaluates `start` first and `end` second, once each. It saves
+each value immediately. Changing either source variable later leaves
+the saved bounds intact. If `start >= end`, both expressions still run
+and the loop skips its body.
+
+The counter is immutable and visible only in the body. It follows the
+same naming and [borrowing rules](#ownership-and-borrowing) as a `let`
+binding. Each iteration has its own block scope. Its [deferred calls](#deferred-calls)
+run before the counter advances, including on `continue`. A `break` or
+`return` runs the cleanup for the scopes it exits and skips the increment.
+
+This program totals the hours worked and counts days with a shift.
+The range `0..hours.len` visits each valid index once.
+
+```rakit
+fn main() -> i32 {
+    let hours = [8, 0, 6, 8, 4, 0, 0]
+    var days = 0
+    var total = 0
+    for i in 0..hours.len {
+        if hours[i] == 0 { continue }
+        days += 1
+        total += hours[i]
+    }
+    io.println(days)
+    io.println(total)
+    return 0
+}
+```
+
+The program prints `4` and `26` on separate lines.
 
 ### Deferred calls
 
@@ -606,7 +653,8 @@ request mode `0600` (owner read and write) before the process umask applies.
 
 | Call | Behavior |
 | --- | --- |
-| `fs.open(path)` | Opens a file for reading. |
+| `fs.open(path)` | Opens a file or directory for reading. |
+| `fs.open_child(dir, name)` | Opens one regular file or directory for reading relative to an open directory descriptor. |
 | `fs.create(path)` | Creates a new file for writing. Fails if the path already exists. |
 | `fs.append(path)` | Opens a file for appending or creates it if absent. Refuses a symbolic link in the final path component. |
 | `fs.read(fd, dst)` | Reads once into an `&mut [u8]`, retrying interrupted reads. Returns the byte count, which may be shorter than the destination. End of file and an empty destination both return zero. |
@@ -642,6 +690,29 @@ fn main() -> i32 {
 
 The example ignores close errors. Call `fs.close` explicitly if the program
 needs to check its result. A write or copy error can leave partial output.
+
+#### Opening a child by name
+
+`fs.open_child(dir: i32, name: &[u8]) -> i32` looks up a single name
+relative to `dir`. For example, after `let dir = fs.open("reports")`
+succeeds, `fs.open_child(dir, "daily.txt")` opens the file inside that
+directory. The caller owns both descriptors and must close each one
+after use. An unsuccessful call leaves `dir` open.
+
+The function checks its arguments in order. A negative descriptor returns
+−9, including Linux's `AT_FDCWD` (−100) for the current directory. A name
+longer than 4,095 bytes returns −36. An empty name, `.`, `..` or a name
+containing a slash or a null byte returns −22.
+
+The function calls Linux `openat` with `O_NOFOLLOW`, `O_NONBLOCK` and
+`O_CLOEXEC`. A symbolic link returns −40. Opening a FIFO for reading
+does not wait for a writer. After opening the child, the function uses
+`fstat` to check its type. It returns the descriptor for a regular file
+or directory. For any other type, including a FIFO, it closes the child
+and returns −22. A failed `fstat` also closes the child. Interrupted
+`openat` and `fstat` calls are retried. Other failures return the
+corresponding negative Linux error number. For example, a regular file
+used as the parent returns −20.
 
 ### Operators and failure behavior
 
@@ -740,7 +811,7 @@ convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.10.
+**Draft only.** These features remain outside compiler 0.0.11.
 
 Dynamic allocation would require an explicit allocator, a fallible result and
 destruction rules for every path out of a scope.
