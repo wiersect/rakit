@@ -1,0 +1,23 @@
+// One bit per channel. Channel zero is the least significant bit.
+fn enable(channels: &mut u64, channel: u64) -> bool {
+    if channel >= 64 {
+        return false
+    }
+    *channels = *channels | (1 << channel)
+    return true
+}
+
+fn main() -> i32 {
+    var channels: u64 = 0x03
+    enable(&mut channels, 63)
+    io.println(channels)
+
+    // Remove the lowest set bit on each iteration.
+    var count: u8 = 0
+    while channels != 0 {
+        channels = channels & (channels - 1)
+        count = count + 1
+    }
+    io.println(count)
+    return 0
+}

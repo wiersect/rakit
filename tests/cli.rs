@@ -126,3 +126,18 @@ fn a_default_binary_path_preserves_unrelated_text_files() {
         "keep me"
     );
 }
+
+#[test]
+fn layout_is_reported_in_bytes_without_the_native_toolchain() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.0.join("layout.rakit"),
+        include_str!("../examples/layout.rakit"),
+    )
+    .unwrap();
+    let report = invoke(&dir, &["--emit", "layout", "layout.rakit"]);
+    assert!(report.status.success());
+    assert_eq!(String::from_utf8(report.stdout).unwrap(),
+        "Header (size 12, align 4)\n  +0  flags: u8\n  +4  sequence: u32\n  +8  length: u16\nPackedHeader (size 7, align 1)\n  +0  flags: u8\n  +1  sequence: u32\n  +5  length: u16\n");
+    assert!(!dir.0.join("layout").exists());
+}

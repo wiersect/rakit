@@ -14,7 +14,9 @@ pub struct Function {
 
 #[derive(Debug)]
 pub enum Inst {
-    Const(Slot, u32),
+    Const(Slot, u64),
+    InitStruct(Slot, Vec<(usize, Slot)>),
+    FieldAddr(Slot, Slot, usize),
     Copy(Slot, Slot),
     InitArray(Slot, Vec<Slot>),
     Address(Slot, Slot),
@@ -48,12 +50,29 @@ impl std::fmt::Display for Function {
                 Const(dst, bits) => {
                     let ty = self.slots[*dst];
                     write!(f, "  %{dst}: {ty} = const ")?;
-                    match ty {
-                        Type::I32 => writeln!(f, "{}", *bits as i32)?,
-                        Type::U32 => writeln!(f, "{bits}")?,
-                        Type::Bool => writeln!(f, "{}", *bits != 0)?,
-                        _ => unreachable!("only scalar constants exist"),
+                    if ty == Type::Bool {
+                        writeln!(f, "{}", *bits != 0)?;
+                    } else if ty.signed() {
+                        let shift = 64 - ty.bytes() * 8;
+                        writeln!(f, "{}", ((*bits << shift) as i64) >> shift)?;
+                    } else {
+                        writeln!(f, "{bits}")?;
                     }
+                }
+                FieldAddr(dst, base, offset) => writeln!(
+                    f,
+                    "  %{dst}: {} = field_addr %{base} + {offset}",
+                    self.slots[*dst]
+                )?,
+                InitStruct(dst, values) => {
+                    write!(f, "  %{dst}: {} = {{", self.slots[*dst])?;
+                    for (i, (offset, value)) in values.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "+{offset}: %{value}")?;
+                    }
+                    writeln!(f, "}}")?;
                 }
                 Copy(dst, src) => writeln!(f, "  %{dst}: {} = copy %{src}", self.slots[*dst])?,
                 Address(dst, src) => {

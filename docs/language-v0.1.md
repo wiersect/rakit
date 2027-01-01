@@ -1,42 +1,45 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.2** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.3** · **Linux x86-64**
 
-The [executable core](#executable-core) defines what the bootstrap compiler
-accepts today. The [memory and safety proposal](#memory-and-safety-proposal)
-describes the next design work. Its examples are design sketches.
-
-Rakit aims to make it possible to answer three questions from a function
-and its compiled output. What values can it access? Which operations can
-fail? Which instructions and allocations does it require?
+The [executable core](#executable-core) describes programs accepted by
+`rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
+covers future work.
 
 ## Executable core
 
 ### Source text
 
 A program occupies one UTF-8 file with a `.rakit` extension. Names are
-case-sensitive. A name starts with an ASCII letter or underscore and
-continues with ASCII letters, digits or underscores. Whitespace separates
-tokens. A `//` comment extends to the next line feed or the end of the file.
-Comments may contain any UTF-8 text.
+case-sensitive and match `[A-Za-z_][A-Za-z0-9_]*`. A `//` comment extends
+to the next line feed or end of file. A line break acts like a space.
 
-The reserved words are `fn`, `let`, `var`, `mut`, `return`, `if`, `else`,
-`while`, `break`, `continue`, `true`, `false`, `i32`, `u32` and `bool`. The three wrapping operations have special syntax
-only when written with `.wrap`. A function may be named `add`.
+Rakit reserves all scalar type names as well as
+`fn`, `struct`, `let`, `var`, `mut`, `return`, `if`, `else`, `while`, `break`,
+`continue`, `true` and `false`. The word `packed` acts as a modifier before
+`struct` and remains available as a name elsewhere.
+
+A decimal integer uses one or more digits. A hexadecimal integer starts
+with `0x` or `0X` followed by one or more hexadecimal digits. Both forms
+forbid separators and type suffixes. The sign is a separate operator.
 
 ### Grammar
 
-Braces in quotes are literal characters. Unquoted braces indicate repetition.
-Square brackets indicate an optional part. `name` follows the lexical rule
-above. `number` is one or more decimal digits with no suffix or separator.
+Quoted characters are literal tokens. Braces indicate repetition and
+square brackets indicate optional syntax. The lexical rules above define
+`name`, `decimal` and `hex`. See [standard output](#standard-output) for
+`text`. The type and storage rules below further restrict expressions.
 
 ```ebnf
-program     = function, { function } ;
+program     = declaration, { declaration } ;
+declaration = function | structure ;
+structure   = [ "packed" ], "struct", name, "{", field, { ",", field }, [ "," ], "}" ;
+field       = name, ":", scalar ;
 function    = "fn", name, "(", [ parameters ], ")", "->", type, block ;
 parameters  = parameter, { ",", parameter }, [ "," ] ;
 parameter   = name, ":", type ;
-type        = [ "&", [ "mut" ] ], ( scalar | "[", scalar, ";", number, "]" ) ;
-scalar      = "i32" | "u32" | "bool" ;
+type        = [ "&", [ "mut" ] ], ( scalar | name | "[", scalar, ";", decimal, "]" ) ;
+scalar      = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "bool" ;
 block       = "{", { statement }, "}" ;
 statement   = simple, [ ";" ] | block | "while", expression, block
             | "if", expression, block, [ "else", block ] ;
@@ -44,120 +47,155 @@ simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
             | target, "=", expression | call
             | "return", expression | "break" | "continue"
             | "io", ".", "println", "(", ( text | expression ), ")" ;
-target      = name | "*", name | name, "[", expression, "]" ;
+target      = name | "*", name | name, "[", expression, "]" | name, ".", name ;
 call        = name, "(", [ arguments ], ")" ;
-expression  = equality ;
-equality    = comparison, { ( "==" | "!=" ), comparison } ;
-comparison  = sum, { ( "<" | "<=" | ">" | ">=" ), sum } ;
+expression  = comparison, { ( "==" | "!=" ), comparison } ;
+comparison  = bit_or, { ( "<" | "<=" | ">" | ">=" ), bit_or } ;
+bit_or      = bit_xor, { "|", bit_xor } ;
+bit_xor     = bit_and, { "^", bit_and } ;
+bit_and     = shift, { "&", shift } ;
+shift       = sum, { ( "<<" | ">>" ), sum } ;
 sum         = product, { ( "+" | "-" ), product } ;
 product     = unary, { ( "*" | "/" | "%" ), unary } ;
-unary       = ( "-" | "!" | "*" | "&", [ "mut" ] ), unary | postfix ;
-postfix     = primary, { "[", expression, "]" | ".", "len" } ;
-primary     = number | "true" | "false" | name | call
-            | "[", arguments, "]"
+unary       = ( "-" | "!" | "~" | "*" | "&", [ "mut" ] ), unary | postfix ;
+postfix     = primary, { "[", expression, "]" | ".", name } ;
+primary     = decimal | hex | "true" | "false" | name | call | layout
+            | "[", arguments, "]" | "(", expression, ")"
+            | name, "{", init, { ",", init }, [ "," ], "}"
             | ( "add" | "sub" | "mul" ), ".", "wrap",
-              "(", expression, ",", expression, [ "," ], ")"
-            | "(", expression, ")" ;
+              "(", expression, ",", expression, [ "," ], ")" ;
+init        = name, ":", expression ;
 arguments   = expression, { ",", expression }, [ "," ] ;
+layout      = ( "size_of" | "align_of" ), "(", name, [ "," ], ")"
+            | "offset_of", "(", name, ",", name, [ "," ], ")" ;
 ```
 
-A line break behaves like a space. A semicolon may terminate any simple
-statement. When the parser sees `* name =` following an expression, it
-starts a dereference assignment. Use a semicolon before a parenthesized
-statement to avoid ambiguity with a call. Branch and loop bodies require
-braces. The grammar describes expression forms before type checking. The
-storage rules below restrict where arrays and references may appear.
-The [standard output](#standard-output) section defines `text`.
+Semicolons are optional after simple statements. The token sequence
+`* name =` following an expression starts a dereference assignment.
+Use a semicolon before a parenthesized statement to separate it from a
+possible call. A struct literal begins with `Name { field:`, so the
+braces in `if flag { work() }` delimit a block.
 
 ### Functions and control flow
 
-Every program defines exactly one `fn main() -> i32`. It takes no arguments.
-Every function declares its parameter and result types. The compiler checks
-all function bodies, including unused ones. Names are visible throughout
-the file, so a function may call a later definition or call itself.
+Every program defines exactly one `fn main() -> i32`. Functions and
+struct types are visible throughout the file. The compiler checks every
+function, including unused ones. Recursion and forward calls are allowed.
 
-Each call evaluates its arguments left to right. A function accepts up to
-six scalar or reference parameters and must return a scalar. Each argument
-must exactly match the declared type. Scalar arguments copy their current
-value. Reference arguments lend the caller's storage to the callee. A
-standalone function call discards the scalar result.
+A function accepts up to six scalar or reference parameters and returns
+one scalar. Arguments evaluate left to right and must match the parameter
+types exactly. Scalar arguments copy their current values. References
+lend storage to the callee. A standalone call discards its result.
 
-A `while` condition must be a `bool`. The program evaluates it before every
-iteration. A `break` exits the nearest enclosing loop. A `continue` jumps
-to its condition. Both statements are illegal outside a loop. The checker
-assumes that a loop might execute zero times, even if its condition is
-the literal `true`.
+An `if` or `while` condition must have type `bool`. Branches and loops
+require braces. A loop tests its condition before each iteration. Within
+the nearest enclosing loop, `break` exits and `continue` retests the
+condition. Both statements are invalid outside a loop.
 
-A `return` ends a path immediately. An `if` requires a `bool` condition and
-executes exactly the selected block. An absent `else` behaves like an empty
-block. Every path through a function must reach a return. This is a
-structural check. Even `if true { return 1 }` requires a return on the
-other path. Unreachable statements after a return, break or continue are
-errors. The same rule applies when neither arm of a branch can fall through.
-
-```rakit
-fn distance(a: i32, b: i32) -> i32 {
-    if a >= b {
-        return a - b
-    }
-    return b - a
-}
-
-fn main() -> i32 {
-    return distance(3, 11)
-}
-```
-
-This example returns 8. If the mathematical distance exceeds the largest
-`i32`, subtraction traps under the checked arithmetic rules below.
+A function cannot fall through its closing brace. The checker considers
+both arms of an `if`, treats an absent `else` as an empty block and assumes
+every loop could run zero times. These rules apply even to literal
+conditions. Statements after an unconditional `return`, `break` or
+`continue` are unreachable and rejected. The same applies after a block
+or conditional for which no path falls through.
 
 ### Names, values and memory
 
-A parameter or `let` introduces an immutable binding. A `var` introduces a
-mutable binding. Every local binding needs an initializer and becomes
-visible after that initializer finishes. Assignment preserves the declared
-or inferred type. For an indexed assignment the program checks the target
-index before evaluating the right side, then writes the result.
-Its scope ends at the closing brace of its block. A binding cannot reuse
-a visible binding name. Sibling branches may use the same local name.
-Functions and local values occupy separate namespaces. In `f(x)`, `f`
-always denotes a function.
+Parameters and `let` bindings are immutable. A `var` binding is mutable.
+Each local requires an initializer. Its name becomes visible after the
+initializer finishes and remains in scope until the block ends. A binding
+cannot reuse a visible local or parameter name. Sibling blocks may reuse
+names. Functions and local values have separate namespaces.
 
-| Type | Values | Representation in the current backend |
+| Signed type | Unsigned type | Size and natural alignment |
 | --- | --- | --- |
-| `i32` | −2,147,483,648 through 2,147,483,647 | 32-bit two's complement |
-| `u32` | 0 through 4,294,967,295 | 32-bit unsigned |
-| `bool` | `false`, `true` | 32-bit slot containing 0 or 1 |
+| `i8` | `u8` | 1 byte |
+| `i16` | `u16` | 2 bytes |
+| `i32` | `u32` | 4 bytes |
+| `i64` | `u64` | 8 bytes |
 
-Scalar values copy. Each call owns its stack frame. Recursion can exhaust
-the process stack. The compiler provides no bound on total stack use.
+A signed integer of width *N* uses two's complement and ranges from
+−2<sup>N−1</sup> through 2<sup>N−1</sup> − 1. An unsigned integer ranges
+from 0 through 2<sup>N</sup> − 1. A `bool` uses four bytes, aligned to
+four bytes, with `false` encoded as 0 and `true` as 1.
+
+Scalars copy on read. Assignment preserves the target type. Every call
+owns its stack frame. The compiler places fixed-size arrays and structs
+directly in that frame.
+
+### Literal typing
+
+An annotation, assignment target, field, parameter or return type can
+supply the expected integer type. Otherwise, a typed operand on either
+side of an operation can supply it. Comparisons resolve their operands
+separately from their `bool` result. Untyped integer expressions default
+to `i32`. No implicit conversions change width, signedness or boolean type.
+
+Decimal and hex literals denote magnitudes. The compiler checks that a
+literal, including a leading minus when present, fits the selected type.
+For example, `let low: i8 = -128` and `let mask: u8 = 0xff` are valid.
+The initializer in `let x: i8 = 0xff` is 255 and exceeds the signed range.
 
 ### Arrays and indexing
 
-A fixed array `[T; N]` owns `N` contiguous four-byte scalar elements. The
-length must be a decimal integer from 1 through 65,536. A literal such as
-`[3, 7, 9]` may initialize a binding. All elements must have the same
-scalar type. An annotation sets the element type and length. Otherwise
-the checker uses the first typed element as context and defaults a list
-of untyped decimal literals to `i32`. Elements evaluate left to right.
+A fixed array `[T; N]` owns `N` contiguous scalar elements with a stride
+equal to the byte size of `T`. The length in a type is a decimal integer
+from 1 through 65,536. An array literal such as `[3, 7, 9]` may initialize
+a binding. Elements evaluate left to right and must share one scalar type.
+An annotation fixes the length and type. Otherwise the checker uses the
+first typed element as context and defaults untyped integers to `i32`.
 
-`values.len` is an `i32` constant. `values[i]` accepts an `i32` or `u32`
-index. A decimal literal outside the range from zero through `N - 1`
-triggers a compile-time error, including a negative literal. Other indices
-are checked at runtime, even if an optimizer could infer their values.
-An invalid index exits with status 103 before a read, write or borrow.
+For a named array or array reference, `values.len` is an `i32` constant.
+An index must have type `i32` or `u32`. The compiler rejects a literal
+index outside `0` through `N - 1`, including a negative literal. Other
+indices undergo a runtime check before reading, writing or borrowing.
+For `values[i] = expr`, the target index is checked before `expr` executes.
 
-Use `var` to change individual elements. Whole-array reassignment and
-nested arrays are unsupported. Pass an array by reference to a function
-using `&[T; N]` or `&mut [T; N]`. Index a named array reference directly.
+### Structs and layout
+
+A struct has at least one uniquely named scalar field. The field name
+`len` is reserved for arrays. A literal must initialize every field exactly
+once. Initializers evaluate in written order. Storage follows declaration
+order. A named struct or struct reference supports direct field access
+such as `header.tag`.
+
+Each ordinary field starts at the next offset aligned to its scalar
+size. The struct alignment equals the largest field alignment. The total
+size includes any trailing padding needed to reach a multiple of that
+alignment. A `packed struct` uses alignment 1 with no padding. Its fields
+may have unaligned addresses. The Linux x86-64 backend permits direct
+loads, stores and borrows of these fields. Packing preserves the target's
+little-endian byte order.
+
+```rakit
+struct Header { tag: u8, count: u32 }
+packed struct Compact { tag: u8, count: u32 }
+
+fn main() -> i32 {
+    var h = Compact { count: 10, tag: 0x80 }
+    h.tag = h.tag | 0x01
+    io.println(h.tag)
+    io.println(size_of(Header))
+    io.println(align_of(Compact))
+    io.println(offset_of(Compact, count))
+    return 0
+}
+```
+
+This program prints `129`, `8`, `1` and `1` on separate lines. The three
+layout queries produce compile-time `i32` values in bytes. Their first
+argument must name a declared struct for the parser to recognize a query.
+`offset_of` counts from the start of that struct. Use
+`rakitc --emit layout file.rakit` to inspect all declared layouts.
 
 ### Ownership and borrowing
 
-A new binding initialized from an existing array takes ownership of its
-storage. The old name becomes unusable. No elements are copied. If one
-branch moves the array and reaches a join, the old name is unavailable
-after the join. A branch that returns does not affect the remaining paths.
-An array declared outside a loop cannot move inside that loop.
+Initializing a new binding from a named array or struct transfers its
+storage without copying. The old name becomes unusable. A move on any
+branch that reaches a join invalidates the old name after the join.
+An outer binding cannot move inside a loop. Mutate individual elements
+or fields through a `var` or an exclusive reference. Whole-array and
+whole-struct reassignment are unsupported.
 
 ```rakit
 fn main() -> i32 {
@@ -172,160 +210,107 @@ fn main() -> i32 {
 }
 ```
 
-This program prints 9. Using `input` after its move would fail at compile
-time. Accessing `data` directly inside the inner block after borrowing it
-would also fail. The following rules govern all reference bindings.
+This program prints `9`. Reading `input` after the move or accessing
+`data` directly during the exclusive borrow would fail at compile time.
 
-- A shared borrow `&x` permits simultaneous readers and prevents mutation
-  or movement of the borrowed storage. An exclusive borrow `&mut x`
-  requires mutable storage and blocks direct access through the owner.
+- A shared borrow `&x` permits multiple readers and prevents mutation or
+  movement. An exclusive borrow `&mut x` requires writable storage and
+  blocks direct access through its owner.
 - A reference holds a typed 64-bit address. Use `*p` to read a named
   scalar reference and `*p = value` to write through an exclusive one.
-  A reference to an array supports indexing and `.len`.
-- An element borrow covers its whole array. Even two distinct indices
-  cannot be borrowed exclusively at once. The compiler tracks a borrow
-  of an element through a named array reference in the same way.
-- A named borrow uses `let` and lasts through the end of its block. A
-  standalone braced block shortens its scope. A temporary borrow used as
-  an argument lasts through evaluation of later arguments and the call.
-- A named reference can be passed directly to a matching parameter.
-  This temporarily lends it to the callee. A second exclusive use in
-  the same call is rejected.
-- References cannot be copied into another binding, reassigned, nested,
-  returned or placed in an array. There is no null literal, pointer
+  Index array references and access struct fields directly.
+- Borrowing one element or field covers the entire array or struct.
+  Two exclusive borrows conflict even when they refer to distinct fields.
+- A named reference uses `let` and lasts to the end of its block. A
+  standalone block can shorten that lifetime. A reference argument stays
+  borrowed through evaluation of later arguments and the call.
+- Pass an existing reference directly to a matching parameter. References
+  cannot be copied into another binding, reassigned, nested, returned or
+  stored in arrays or structs. The language has no null literal, pointer
   arithmetic or integer-to-pointer conversion.
 
 ### Standard output
 
-`io.println` is a built-in statement taking one scalar expression or one
-double-quoted UTF-8 text literal. It writes the value and a line feed
-to standard output. Integers print in decimal. Booleans print as `true`
-or `false`. The statement does not require an import. Text literals are
-available only as direct arguments to this statement.
+`io.println` takes one scalar expression or double-quoted UTF-8 text
+literal and writes its value followed by a line feed. Integers print in
+decimal and booleans as `true` or `false`. Text literals are available
+only as direct arguments to this built-in statement.
 
-Text may include escaped quotes (`\"`), backslashes (`\\`), line feeds
-(`\n`), tabs (`\t`), carriage returns (`\r`) and null bytes (`\0`).
-Unescaped physical line breaks and unknown escapes are invalid.
-
-### Literal typing
-
-1. An explicit binding type, an assignment target, a parameter or a return type supplies
-   the expected integer type for an arithmetic expression.
-2. In the absence of such a type, a typed operand on either side supplies
-   the integer type. This includes a typed operand inside an arithmetic
-   subexpression. A comparison supplies its own `bool` result and resolves
-   its operands separately.
-3. A decimal literal with no integer context defaults to `i32`. The
-   expression `-2147483648` is valid. Unary minus always requires `i32`.
-4. A literal outside the selected type's range is a compile-time error.
-   A previously typed value never changes signedness implicitly.
-   Boolean values and integers never convert implicitly.
-
-```rakit
-fn main() -> i32 {
-    let limit: u32 = 4294967295
-    let next = sub.wrap(limit, 1)
-    if 4294967294 == next {
-        return 0
-    }
-    return 1
-}
-```
-
-Here `next` is a `u32`. The left literal of the equality inherits that
-type from the right operand. Removing the type on `limit` would make its
-initializer exceed the default `i32` range.
+Supported escapes are `\"`, `\\`, `\n`, `\t`, `\r` and `\0` for a quote,
+backslash, line feed, tab, carriage return and null byte. Unescaped
+physical line breaks and unknown escapes are invalid.
 
 ### Operators and failure behavior
 
-Operators appear below in decreasing binding strength. Binary operators
-within a row group left to right. Unary operators group right to left.
-Binary operands evaluate left to right. The first trap ends the process.
+Precedence decreases down the table. Postfix and binary operators group
+left to right. Prefix operators group right to left. Binary operands
+evaluate left to right. Both operands of a binary operation must have
+the same type, including shift counts.
 
 | Operators | Operand types | Result |
 | --- | --- | --- |
-| Postfix `[i]`, `.len` | Named array or array reference | Element type or `i32` length |
-| Prefix `&`, `&mut`, `*` | Borrowable storage or a scalar reference | Reference or scalar |
-| Prefix `-`, `!` | `i32` for negation, `bool` for logical inversion | Operand type |
-| `*`, `/`, `%` | Same integer type | Operand type |
-| `+`, `-` | Same integer type | Operand type |
-| `<`, `<=`, `>`, `>=` | Same integer type | `bool` |
-| `==`, `!=` | Same scalar type | `bool` |
+| `[i]`, `.len`, `.field` | Named array, struct or corresponding reference | Element, `i32` length or field |
+| Prefix `&`, `&mut`, `*`, `-`, `!`, `~` | See prefix rules below | Reference or scalar |
+| `*`, `/`, `%` | Integer | Operand type |
+| `+`, `-` | Integer | Operand type |
+| `<<`, `>>` | Integer | Operand type |
+| `&` (AND) | Integer | Operand type |
+| `^` (XOR) | Integer | Operand type |
+| `\|` (OR) | Integer | Operand type |
+| `<`, `<=`, `>`, `>=` | Integer | `bool` |
+| `==`, `!=` | Scalar | `bool` |
 
-Ordinary integer arithmetic checks overflow in every build. Signed division
-truncates toward zero. A nonzero signed remainder has the dividend's sign.
-For example, `-7 / 3` yields `-2` and `-7 % 3` yields `-1`.
+Prefix `&` and `&mut` borrow storage. Prefix `*` reads a scalar reference.
+Unary minus requires a signed integer, `!` inverts a boolean and `~`
+complements an integer at its declared width.
 
-`add.wrap(a, b)`, `sub.wrap(a, b)` and `mul.wrap(a, b)` each require two
-operands of one integer type. They compute the low 32 bits of the exact
-result and interpret the bits in the operand type. The choice to wrap
-applies to that operation only. In `add.wrap(a + b, c)`, the inner
-addition still checks for overflow.
+Ordinary arithmetic checks overflow in every build. Signed division
+truncates toward zero. A nonzero remainder has the dividend's sign.
+`add.wrap(a, b)`, `sub.wrap(a, b)` and `mul.wrap(a, b)` keep the low
+*N* bits of the exact result at the operand width. Wrapping applies
+only to that operation. In `add.wrap(a + b, c)`, the inner sum still
+checks overflow.
 
-| Event | Observable process status |
+A left shift inserts zeros and discards high bits without trapping.
+A right shift propagates the sign bit for signed integers and inserts
+zeros for unsigned integers. The count must be in the range 0 through *N* − 1.
+The runtime checks the full count before shifting.
+
+| Event | Process exit status |
 | --- | --- |
-| Normal return from `main` | Least significant eight bits of the returned `i32` |
-| Overflow, unsigned underflow or negation of the minimum `i32` | 101 |
-| Minimum `i32` divided by −1 or reduced modulo −1 | 101 |
+| Normal return from `main` | Low eight bits of its `i32` result |
+| Arithmetic overflow, unsigned underflow or negation of the signed minimum | 101 |
+| Signed minimum divided by −1 or reduced modulo −1 | 101 |
 | Division or remainder with a zero divisor | 102 |
-| Index outside an array | 103 |
-| Unrecoverable write error reported by the operating system | 104 |
+| Array index outside bounds | 103 |
+| Unrecoverable standard output write error | 104 |
+| Shift count negative or at least the operand width in bits | 105 |
 
-Traps use the Linux exit system call and print no message. A program
-can also return these status values explicitly.
-The checker validates types and the range of literals. Expressions such
-as `1 / 0` pass type checking and trap when evaluated.
+The first trap exits without a message. Programs may also return these
+statuses explicitly. Expressions such as `1 / 0` and `1 << 32` pass type
+checking and trap when evaluated.
 
 ### Bootstrap limits
 
-The parser limits expression nesting to 64 levels, including grouped
-expressions, calls, operators and the final leaf. Each function may nest
-up to 64 levels of blocks, branches and loops. The compiler rejects
-a local slot area larger than 1 MiB per function, including temporary
-slots and padding. The internal calling convention and slot layout are
-implementation details. They carry no compatibility guarantee for other
-compilers or future releases.
+Expression nesting is limited to 64 levels, including grouped expressions,
+calls, operators and leaves. Blocks, branches and loops share a separate
+64-level limit per function. Each struct and each function's local storage
+area must fit within 1 MiB. The local limit includes temporary slots and
+padding. Recursion can exhaust the process stack. There is no bound on
+total stack use and no stable external calling convention.
 
 ## Memory and safety proposal
 
-**Draft only.** The syntax and rules in this section are proposals for the
-next implementation milestones. Compiler 0.0.2 does not parse them.
+**Draft only.** These features remain outside compiler 0.0.3.
 
-### Slices and dynamic storage
+A future slice `&[T]` would borrow elements with a runtime length. Dynamic
+allocation would require an explicit allocator, a fallible result and
+destruction rules for every path out of a scope.
 
-A future `u8` value occupies one byte. The proposed `usize` has the target's
-address width. A slice `&[T]` would borrow a sequence of elements with a
-runtime length, allowing one function to accept different array lengths.
+Proposed machine features include carry flags and target-specific
+instructions. Raw addresses and assembly would require an explicit
+`unsafe` boundary. A proposed `@no_alloc` contract would cover transitive
+calls. Proving stack limits would also require bounds on recursion.
 
-```text
-fn first_or_zero(bytes: &[u8]) -> u8 {
-    if bytes.len == 0 {
-        return 0
-    }
-    return bytes[0]
-}
-```
-
-Heap allocation would require an explicit allocator and a fallible result.
-The design needs to define destruction on normal returns, early returns,
-loop exits and error paths before adding heap owners.
-
-### Machine operations and safety boundaries
-
-Typed operations such as `sub.wrap` provide the first layer of hardware
-control. Future operations may expose carry flags and selected instruction
-families. Raw pointer dereferences and arbitrary target assembly require
-an explicit `unsafe` boundary. An assembly block must identify its target,
-inputs, outputs, clobbered registers and memory effects. The programmer
-is responsible for contracts the compiler cannot prove. Ordinary type
-and scope rules still apply around the block.
-
-The proposed `@no_alloc` contract covers the transitive set of calls.
-A function with an unknown allocation effect cannot satisfy this contract.
-Stack limits need a separate proof that includes frame sizes, call paths
-and recursion. The draft makes no timing guarantee.
-
-Self-hosting comes later. It requires data structures, text handling,
-file operations and enough of the memory model to implement the compiler
-in Rakit. The [bootstrap plan](compiler.md#self-hosting-plan) defines how
-to verify that transition.
+Self-hosting depends on data structures, text handling and file operations.
+The [bootstrap plan](compiler.md#self-hosting-plan) describes that transition.

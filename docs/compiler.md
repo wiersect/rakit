@@ -1,9 +1,10 @@
-# Inside rakitc 0.0.2
+# Inside rakitc 0.0.3
 
 The bootstrap compiler builds a single Rakit source file for Linux x86-64.
 The Rust library exposes `compile(&str)`, which returns a checked `Program`
-or one `Diagnostic`. The command-line driver selects the output and runs
-external tools only for native builds.
+or one `Diagnostic`. A checked program exposes `layout()`, `ir()` and
+`assembly()`. The command-line driver selects the output and runs external
+tools only for native builds.
 
 ## Compilation path
 
@@ -11,16 +12,19 @@ external tools only for native builds.
 | --- | --- | --- |
 | Tokenization | [lexer.rs](../src/lexer.rs) | Recognize tokens and preserve byte ranges in UTF-8 input |
 | Parsing | [parser.rs](../src/parser.rs), [ast.rs](../src/ast.rs) | Build a syntax tree with source spans and operator precedence |
+| Struct layout | [layout.rs](../src/layout.rs) | Compute field offsets, size and alignment in bytes |
 | Semantic analysis | [check.rs](../src/check.rs) | Resolve signatures and bindings, check types and control flow, and lower expressions |
-| Storage and borrowing | [check/storage.rs](../src/check/storage.rs) | Check moves, borrows and writes, and lower array and reference operations |
+| Storage and borrowing | [check/storage.rs](../src/check/storage.rs) | Check moves, borrows and writes, and lower array, struct and reference operations |
 | Typed IR | [ir.rs](../src/ir.rs) | Represent values and addresses as numbered slots and control flow as branches and labels |
-| Code generation | [backend.rs](../src/backend.rs) | Lay out stack frames and emit NASM instructions, calls and runtime checks |
+| Code generation | [backend.rs](../src/backend.rs), [arithmetic.rs](../src/backend/arithmetic.rs) | Lay out stack frames and emit NASM instructions, calls and runtime checks |
 | Output | [main.rs](../src/main.rs) | Write text or invoke NASM and GNU ld, then install the result |
 | Error reporting | [diagnostic.rs](../src/diagnostic.rs) | Show the filename, one-based location, source line and caret range |
 
-The parser uses precedence climbing for binary operators. It limits both
-recursive descent and the height of the tree. A long left-associative
-expression can produce a deep tree even when the parser uses little stack.
+The parser collects struct names in declaration order before parsing the
+module. Functions can use a type declared later in the file. The parser
+uses precedence climbing for binary operators and limits both recursive
+descent and tree height. A long left-associative expression can produce a
+deep tree even when the parser uses little stack.
 
 The checker collects signatures before checking bodies, so functions can
 call one another in any order. It checks each initializer before introducing
@@ -28,6 +32,59 @@ the binding into its scope. Every function must return a scalar on all
 paths. A `return`, `break` or `continue` ends the current path. The checker
 rejects unreachable statements and treats a `while` body as potentially
 skipped.
+
+## Inspect a struct layout
+
+Run these commands from the project root. Both check the entire source
+file and print text without invoking NASM or the linker.
+
+```sh
+./bin/rakitc --emit layout examples/layout.rakit
+./bin/rakitc --emit ir examples/layout.rakit
+```
+
+The [layout example](../examples/layout.rakit) declares the same fields
+in a regular struct and a packed struct. The first command reports byte
+offsets from the start of each struct.
+
+```text
+Header (size 12, align 4)
+  +0  flags: u8
+  +4  sequence: u32
+  +8  length: u16
+PackedHeader (size 7, align 1)
+  +0  flags: u8
+  +1  sequence: u32
+  +5  length: u16
+```
+
+Fields are scalars and stay in declaration order. A regular struct aligns
+each field to its width in bytes, then rounds the total size up to the
+largest field alignment. `Header` has three padding bytes before
+`sequence` and two at the end. A `packed struct` uses alignment 1 for
+every field and the whole struct. The x86-64 backend can load and store
+the unaligned `sequence` directly. The layout pass rejects structs larger
+than 1 MiB.
+
+The second command shows how the checker uses these offsets. Its output
+starts with `struct#0 = Header` and `struct#1 = PackedHeader`. In `main`,
+the checker evaluates field initializers in source order and records each
+value slot with its byte offset in `InitStruct`.
+
+```text
+  %0: u8 = const 160
+  %1: u32 = const 42
+  %2: u16 = const 512
+  %3: struct#1 = {+0: %0, +1: %1, +5: %2}
+  %4: &mut struct#1 = address %3
+  %5: i32 = call mark_ready(%4)
+```
+
+The `sequence` value in `%1` starts one byte into the packed object in
+`%3`. Reading or writing a field uses `field_addr` followed by `load` or
+`store`. The queries `size_of(Header)`, `align_of(Header)` and
+`offset_of(PackedHeader, sequence)` lower to `i32` constants 12, 4 and 1.
+No runtime lookup is necessary.
 
 ## Follow a value into machine code
 
@@ -51,11 +108,48 @@ jo rakit_overflow
 mov [rbp - 12], eax
 ```
 
-The type of the operands determines which flag the backend tests. Checked
-signed addition branches on overflow with `jo`. Checked unsigned addition
-branches on carry with `jc`. An explicit wrapping addition keeps the low
-32 bits without either branch. The release profile optimizes the Rust
-compiler itself. It leaves these Rakit arithmetic semantics unchanged.
+The type of the operands determines the register width and which flag the
+backend tests. Checked signed addition branches on overflow with `jo`.
+Checked unsigned addition branches on carry with `jc`. With `i32` inputs,
+`add.wrap(a, b)` keeps the low 32 bits and omits the branch.
+
+## Integer widths and checks
+
+Decimal and hexadecimal literals take their type from context and default
+to `i32`. Both operands must have the same type, including the count in a
+shift. The checker tests a literal's magnitude before applying the sign,
+so `let n: i8 = -128` fits. The IR stores each constant as a `u64` bit
+pattern masked to its declared width. The text renderer interprets the
+sign bit at that width when printing signed constants.
+
+The backend selects instructions for the operand width directly.
+
+| Types | Bytes | Left operand and result | Right operand |
+| --- | ---: | --- | --- |
+| `i8`, `u8` | 1 | `al` | `cl` |
+| `i16`, `u16` | 2 | `ax` | `cx` |
+| `i32`, `u32` | 4 | `eax` | `ecx` |
+| `i64`, `u64` | 8 | `rax` | `rcx` |
+
+- Checked subtraction uses the same flag rules as addition. Signed
+  negation checks overflow. Multiplication uses `imul` for signed inputs
+  and `mul` for unsigned inputs. Both checked forms test overflow.
+  `add.wrap`, `sub.wrap` and `mul.wrap` keep the low bits at the operand width.
+- Division and remainder check for zero and for the signed minimum
+  divided by −1 before issuing `div` or `idiv`. The latter case traps for
+  both operators. Byte division returns the remainder in `ah`. Wider
+  divisions use `dx`, `edx` or `rdx`.
+- `&`, `|`, `^` and `~` operate on the declared number of bits. Shifts compare
+  the full count against that width using an unsigned comparison. This
+  catches negative counts and oversized counts before x86 masks `cl`.
+  Left shift uses `shl`. Right shift uses `sar` for signed integers and
+  `shr` for unsigned integers.
+- Comparisons use the operand width and signedness. The backend writes
+  the condition to `al` and zero-extends it into `eax`, producing a
+  four-byte `bool` with value 0 or 1.
+
+The release profile optimizes the Rust compiler itself. It leaves these
+Rakit arithmetic semantics unchanged.
 
 ## Storage and control flow
 
@@ -69,17 +163,18 @@ true branch or exits a loop. The checker tracks the innermost loop's
 condition and exit labels for `continue` and `break`. Slots are allocated
 once per function call and reused across iterations.
 
-An array literal initializes contiguous storage. Binding an existing
-array to a new name transfers its slot and invalidates the old name
-without copying elements. At a branch join, an array is unavailable if
-any path reaching the join moved it. The checker rejects moves of an
-outer array inside a loop.
+Arrays and structs occupy inline storage. Binding either to a new name
+transfers its slot and invalidates the old name without copying the data.
+At a branch join, the original binding is unavailable if any path reaching
+the join moved it. The checker rejects moves of an outer array or struct
+inside a loop.
 
 The checker tracks shared and exclusive borrows by owner slot. A borrow
-of one element covers the whole array. A named borrow lasts until its
-block ends. A temporary reference argument stays borrowed through the
-remaining arguments and the call. Functions cannot return references or
-arrays. These rules require no runtime borrow table.
+of one element covers the whole array, and a borrow of one field covers
+the whole struct. A named borrow lasts until its block ends. A temporary
+reference argument stays borrowed through the remaining arguments and
+the call. Functions receive arrays and structs by reference and return
+only scalars. These rules require no runtime borrow table.
 
 ## Follow a reference into machine code
 
@@ -108,9 +203,10 @@ fn get(%0: i32, %1: &[i32; 2]) -> i32 {
 }
 ```
 
-The checker rejects out-of-range literal indices. The backend checks each
-emitted `index_checked` before forming the address. The unsigned `jae`
-branch catches both negative `i32` indices and values at or above the length.
+Indices must be `i32` or `u32`. The checker rejects out-of-range literal
+indices. The backend checks each emitted `index_checked` before forming
+the address. The unsigned `jae` branch catches both negative `i32` indices
+and values at or above the length.
 
 ```asm
 mov eax, [rbp - 4]
@@ -120,27 +216,44 @@ mov rcx, [rbp - 16]
 lea rax, [rcx + rax * 4]
 ```
 
-The same check protects writes through `store` and borrows of elements.
-The program exits with **103** on a bounds violation, **101** on checked
-arithmetic overflow and **102** on division or remainder by zero. A
-normal return can produce the same exit status.
+The multiplier in `lea` is the element width in bytes. An array of `u8`
+uses 1 and an array of `i64` uses 8. The same bounds check protects
+writes through `store` and borrows of elements.
 
 ## Standard output
 
 The parser recognizes `io.println` as a statement. The checker lowers
-a literal to `PrintText` and a scalar to `PrintValue`. The
+a text literal to `PrintText` and a scalar expression to `PrintValue`. The
 [output emitter](../src/backend/output.rs) generates only the helpers the
 program uses. Literal text goes into the read-only section as numeric UTF-8
 bytes. The assembler never interprets the source text as instructions.
 
-The [integer formatter](../src/backend/integer.asm) builds decimal digits
-backward in a stack buffer. It widens signed values before negation so
-that the minimum `i32` prints correctly. The
-[write helper](../src/backend/write.asm) uses the Linux write system call,
-retries an interrupted write and handles partial writes. If the system
-call reports a permanent error, the program exits with status 104. The
-operating system can also terminate the program with a signal, for
-example when the reader of a pipe exits.
+The output emitter sign-extends narrow signed integers and zero-extends
+narrow unsigned integers into `rax`. It loads 64-bit values directly.
+For signed values it copies `rax` to `r8`. For unsigned values it clears
+`r8`. The [integer formatter](../src/backend/integer.asm) tests the sign
+bit of `r8` to decide whether to print a minus sign. It divides the
+unsigned magnitude by ten to build decimal digits backward in a 24-byte
+stack buffer. This handles both `-9223372036854775808` and
+`18446744073709551615`. Booleans use a separate helper that selects
+`true` or `false`.
+
+The [write helper](../src/backend/write.asm) uses the Linux write system
+call, retries an interrupted write and handles partial writes.
+
+## Runtime exit codes
+
+| Exit code | Cause |
+| ---: | --- |
+| 101 | Checked arithmetic overflow, including `MIN / -1` and `MIN % -1` for signed integers |
+| 102 | Division or remainder by zero |
+| 103 | Array index outside the valid range |
+| 104 | Output failed or the write made no progress |
+| 105 | Shift count below zero or at least the operand width in bits |
+
+A normal return from `main` can produce the same status. The operating
+system can also terminate the program with a signal, for example when the
+reader of a pipe exits.
 
 ## Calls and process startup
 
@@ -150,17 +263,23 @@ loader or external libraries.
 
 Calls accept up to six arguments. Each argument uses one register selected
 by position and type. In `get(1, &values)`, the index travels in `edi`
-and the array address in `rsi`. The result travels in `eax`.
+and the array address in `rsi`. The `i32` result travels in `eax`.
 
-| Argument | 1 | 2 | 3 | 4 | 5 | 6 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Scalar | `edi` | `esi` | `edx` | `ecx` | `r8d` | `r9d` |
-| Reference | `rdi` | `rsi` | `rdx` | `rcx` | `r8` | `r9` |
+| Type | 1 | 2 | 3 | 4 | 5 | 6 | Return |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `i8`, `u8` | `dil` | `sil` | `dl` | `cl` | `r8b` | `r9b` | `al` |
+| `i16`, `u16` | `di` | `si` | `dx` | `cx` | `r8w` | `r9w` | `ax` |
+| `i32`, `u32`, `bool` | `edi` | `esi` | `edx` | `ecx` | `r8d` | `r9d` | `eax` |
+| `i64`, `u64` | `rdi` | `rsi` | `rdx` | `rcx` | `r8` | `r9` | `rax` |
+| Reference | `rdi` | `rsi` | `rdx` | `rcx` | `r8` | `r9` | Forbidden |
 
 The caller evaluates arguments left to right before loading the registers.
-The callee saves them in its first slots. Scalars, including booleans,
-occupy four bytes each. An inline array uses four bytes per element.
-References occupy eight bytes and start at eight-byte boundaries.
+The callee saves them in its first slots. Each scalar slot is aligned
+to its width. An inline array uses the element alignment and stride.
+An inline struct uses its computed size and alignment. References
+occupy eight bytes and start at eight-byte boundaries. Slot offsets grow
+downward from `rbp`. Fields and elements run toward higher addresses
+from the start of their slot.
 
 Each function saves `rbp` and rounds its slot area up to 16 bytes for
 call alignment. The checker uses the backend's `frame_size` calculation
@@ -202,22 +321,23 @@ cargo test --release --locked --offline
 ```
 
 Formatting and linting require Rustfmt and Clippy. The native test suite
-also needs an executable temporary directory. Tests that launch a program
-check its process status. The arithmetic tests compare full 32-bit values
-inside Rakit before reducing the outcome to a small exit code.
+also needs Linux x86-64, NASM, GNU ld and an executable temporary
+directory. Native tests check exit status, exact output and empty standard
+error. Arithmetic tests compare full-width values inside Rakit before
+reducing the outcome to a small exit code.
 
 | Test group | Focus |
 | --- | --- |
 | Parser and backend unit tests | Precedence, source boundaries, nesting, symbol names and stack layout |
 | [Semantic checks](../tests/check.rs) | Entry points, visibility, branch coverage, type inference and rejected programs |
 | [Command-line tests](../tests/cli.rs) | Text output without external tools, source preservation, errors and temporary files |
-| [Native tests](../tests/native.rs) | ELF execution, arithmetic, recursion, loops, mixed arguments, borrowing, bounds traps and exact output |
+| [Native tests](../tests/native.rs) | ELF execution, integer widths, shifts, struct layout, recursion, loops, mixed arguments, borrowing, traps and exact output |
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.2 supports
-   loops, fixed-size arrays and scoped borrows. Keep accepted and rejected
-   programs as a common test suite for future compilers.
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.3 supports
+   fixed-width integers, loops, arrays, structs and scoped borrows. Keep
+   accepted and rejected programs as a common test suite for future compilers.
 2. **Stage 1, planned.** Extend Rakit with facilities for representing
    syntax trees, reading source files and writing output. Write a second
    compiler in Rakit. Build it with Stage 0 and run the same tests with

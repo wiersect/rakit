@@ -2,6 +2,7 @@
 use crate::ast::{self, Binary, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Function, Inst, Label, Slot};
+use crate::layout::Layout;
 use std::collections::{HashMap, HashSet};
 
 mod storage;
@@ -22,7 +23,7 @@ struct Loan {
 type Result<T> = std::result::Result<T, Diagnostic>;
 type Signatures<'a> = HashMap<&'a str, &'a ast::Function>;
 
-pub fn lower(source: &[ast::Function]) -> Result<Vec<Function>> {
+pub fn lower(source: &[ast::Function], layouts: &[Layout]) -> Result<Vec<Function>> {
     // Collect every signature first so forward calls and recursion work.
     let mut functions = HashMap::new();
     for function in source {
@@ -36,10 +37,16 @@ pub fn lower(source: &[ast::Function]) -> Result<Vec<Function>> {
         if function.result.scalar().is_none() {
             return Err(Diagnostic::new(
                 name.span,
-                "functions must return a scalar value, references and arrays cannot escape",
+                "functions must return a scalar value, references, arrays and structs cannot escape",
             ));
         }
         for (param, ty) in &function.params {
+            if matches!(ty, Type::Struct(_)) {
+                return Err(Diagnostic::new(
+                    param.span,
+                    "pass a struct by reference using &T or &mut T",
+                ));
+            }
             if matches!(ty, Type::Array(..)) {
                 return Err(Diagnostic::new(
                     param.span,
@@ -69,12 +76,13 @@ pub fn lower(source: &[ast::Function]) -> Result<Vec<Function>> {
 
     source
         .iter()
-        .map(|function| Checker::new(&functions, function).finish(function))
+        .map(|function| Checker::new(&functions, function, layouts).finish(function))
         .collect()
 }
 
 struct Checker<'a> {
     functions: &'a Signatures<'a>,
+    layouts: &'a [Layout],
     scopes: Vec<HashMap<&'a str, Binding>>,
     loans: Vec<Loan>,
     moved: HashSet<&'a str>,
@@ -84,9 +92,10 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn new(functions: &'a Signatures<'a>, function: &ast::Function) -> Self {
+    fn new(functions: &'a Signatures<'a>, function: &ast::Function, layouts: &'a [Layout]) -> Self {
         Self {
             functions,
+            layouts,
             scopes: vec![HashMap::new()],
             loans: Vec::new(),
             moved: HashSet::new(),
@@ -116,7 +125,7 @@ impl<'a> Checker<'a> {
                 ),
             ));
         }
-        if crate::backend::frame_size(&self.ir.slots) > 1024 * 1024 {
+        if crate::backend::frame_size(&self.ir.slots, self.layouts) > 1024 * 1024 {
             return Err(Diagnostic::new(
                 function.name.span,
                 "stack frame exceeds the 1 MiB per-function limit",
@@ -267,7 +276,16 @@ impl<'a> Checker<'a> {
         match &expr.kind {
             ExprKind::Int(_) => None,
             ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) => Some(Type::Bool),
-            ExprKind::Unary(Unary::Neg, _) => Some(Type::I32),
+            ExprKind::Unary(Unary::Neg | Unary::BitNot, arg) => self.hint(arg),
+            ExprKind::Struct(id, _) => Some(Type::Struct(*id)),
+            ExprKind::Field(base, name) => {
+                let id = self.hint(base)?.struct_id()?;
+                self.layouts[id]
+                    .field(name)
+                    .ok()
+                    .map(|field| field.ty.into())
+            }
+            ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf(..) => Some(Type::I32),
             ExprKind::Var(name) => self.lookup(name).map(|b| self.ir.slots[b.slot]),
             ExprKind::Len(_) => Some(Type::I32),
             ExprKind::Deref(e) => match self.hint(e) {
@@ -282,30 +300,62 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn constant(&mut self, ty: Type, bits: u32) -> Slot {
+    fn constant(&mut self, ty: Type, bits: u64) -> Slot {
         let slot = self.slot(ty);
         self.ir.body.push(Inst::Const(slot, bits));
         slot
     }
 
+    /// Test the magnitude before applying a sign so signed MIN always fits.
+    /// Keep only the bits that belong to the declared type in the IR.
+    fn integer(
+        &mut self,
+        n: u64,
+        negative: bool,
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<Slot> {
+        let ty = expected
+            .filter(|ty| ty.integer() && (!negative || ty.signed()))
+            .unwrap_or(Type::I32);
+        let width = 8 * ty.bytes();
+        let mask = u64::MAX >> (64 - width);
+        let limit = if ty.signed() {
+            (mask >> 1) + u64::from(negative)
+        } else {
+            mask
+        };
+        if n > limit {
+            let sign = if negative { "-" } else { "" };
+            return Err(Diagnostic::new(
+                span,
+                format!("integer literal {sign}{n} does not fit in {ty}"),
+            ));
+        }
+        Ok(self.constant(ty, if negative { n.wrapping_neg() & mask } else { n }))
+    }
+
     fn expr(&mut self, expr: &Expr, expected: Option<Type>) -> Result<Slot> {
         let span = expr.span;
         let slot = match &expr.kind {
-            ExprKind::Int(n) => {
-                let ty = if expected == Some(Type::U32) {
-                    Type::U32
-                } else {
-                    Type::I32
-                };
-                if *n > u32::MAX as u64 || (ty == Type::I32 && *n > i32::MAX as u64) {
-                    return Err(Diagnostic::new(
-                        span,
-                        format!("integer literal {n} does not fit in {ty}"),
-                    ));
-                }
-                self.constant(ty, *n as u32)
+            ExprKind::Int(n) => self.integer(*n, false, expected, span)?,
+            ExprKind::Bool(value) => self.constant(Type::Bool, u64::from(*value)),
+            ExprKind::Struct(..) => {
+                return Err(Diagnostic::new(
+                    span,
+                    "a struct literal must initialize a binding",
+                ))
             }
-            ExprKind::Bool(value) => self.constant(Type::Bool, u32::from(*value)),
+            ExprKind::Field(base, name) => {
+                let (ptr, _) = self.field_address(base, name, false)?;
+                self.load(ptr)
+            }
+            ExprKind::SizeOf(id) => self.constant(Type::I32, self.layouts[*id].size as u64),
+            ExprKind::AlignOf(id) => self.constant(Type::I32, self.layouts[*id].align as u64),
+            ExprKind::OffsetOf(id, name) => {
+                let offset = self.layouts[*id].field(name)?.offset;
+                self.constant(Type::I32, offset as u64)
+            }
             ExprKind::Var(_) => self.read_binding(expr)?,
             ExprKind::Index(base, index) => {
                 let (ptr, _) = self.index_address(base, index, false)?;
@@ -317,7 +367,7 @@ impl<'a> Checker<'a> {
                 let len = self.ir.slots[binding.slot].len().ok_or_else(|| {
                     Diagnostic::new(span, ".len requires an array or array reference")
                 })?;
-                self.constant(Type::I32, len as u32)
+                self.constant(Type::I32, len as u64)
             }
             ExprKind::Deref(ptr) => {
                 let slot = self.deref(ptr, false)?;
@@ -369,21 +419,16 @@ impl<'a> Checker<'a> {
                 slot
             }
             ExprKind::Unary(Unary::Neg, arg) if matches!(arg.kind, ExprKind::Int(_)) => {
-                // The magnitude of i32::MIN is one greater than i32::MAX.
                 let ExprKind::Int(n) = arg.kind else {
                     unreachable!()
                 };
-                if n > (1u64 << 31) {
-                    return Err(Diagnostic::new(
-                        span,
-                        format!("integer literal -{n} does not fit in i32"),
-                    ));
-                }
-                self.constant(Type::I32, (n as u32).wrapping_neg())
+                self.integer(n, true, expected, span)?
             }
             ExprKind::Unary(op, arg) => {
+                let context = expected.filter(|t| t.integer()).or_else(|| self.hint(arg));
                 let ty = match op {
-                    Unary::Neg => Type::I32,
+                    Unary::Neg => context.filter(|t| t.signed()).unwrap_or(Type::I32),
+                    Unary::BitNot => context.filter(|t| t.integer()).unwrap_or(Type::I32),
                     Unary::Not => Type::Bool,
                 };
                 let input = self.expr(arg, Some(ty))?;
@@ -392,7 +437,7 @@ impl<'a> Checker<'a> {
                 slot
             }
             ExprKind::Binary(op, left, right) => {
-                let context = expected.filter(|ty| !op.is_comparison() && *ty != Type::Bool);
+                let context = expected.filter(|ty| !op.is_comparison() && ty.integer());
                 let operand = context
                     .or_else(|| self.hint(left))
                     .or_else(|| self.hint(right))
@@ -422,13 +467,29 @@ impl<'a> Checker<'a> {
         Ok(slot)
     }
 
+    fn type_name(&self, ty: Type) -> String {
+        match ty {
+            Type::Struct(id) => self.layouts[id].name.clone(),
+            Type::StructRef(id, mutable) => format!(
+                "&{}{}",
+                if mutable { "mut " } else { "" },
+                self.layouts[id].name
+            ),
+            _ => ty.to_string(),
+        }
+    }
+
     fn require(&self, slot: Slot, expected: Option<Type>, span: Span) -> Result<()> {
         if let Some(ty) = expected {
             let actual = self.ir.slots[slot];
             if actual != ty {
                 return Err(Diagnostic::new(
                     span,
-                    format!("expected {ty}, found {actual}"),
+                    format!(
+                        "expected {}, found {}",
+                        self.type_name(ty),
+                        self.type_name(actual)
+                    ),
                 ));
             }
         }

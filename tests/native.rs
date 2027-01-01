@@ -512,3 +512,253 @@ fn output_does_not_change_the_callers_slots_or_control_flow() {
         "-2\n-1\n0\n1\n",
     );
 }
+
+#[test]
+fn integer_limits_print_and_compare_at_the_declared_width() {
+    for bits in [8, 16, 32, 64] {
+        let top = 1_i128 << (bits - 1);
+        let (min, max, unsigned_max) = (-top, top - 1, top * 2 - 1);
+        let source = format!(
+            "fn main() -> i32 {{
+                let lo: i{bits} = {min}
+                let hi: i{bits} = 0x{max:x}
+                let high: u{bits} = {top}
+                let all: u{bits} = 0x{unsigned_max:X}
+                if lo >= hi {{ return 1 }}
+                if high <= 1 {{ return 2 }}
+                if high >= all {{ return 3 }}
+                io.println(lo)
+                io.println(hi)
+                io.println(high)
+                io.println(all)
+                return 0
+            }}"
+        );
+        expect_program(
+            &source,
+            0,
+            &format!("{min}\n{max}\n{top}\n{unsigned_max}\n"),
+        );
+    }
+}
+
+#[test]
+fn checked_and_wrapping_arithmetic_use_the_operand_width() {
+    for bits in [8, 16, 32, 64] {
+        let top = 1_i128 << (bits - 1);
+        let source = format!(
+            "fn main() -> i32 {{
+                let lo: i{bits} = -{top}
+                let hi: i{bits} = {max}
+                let all: u{bits} = {unsigned_max}
+                let zero: u{bits} = 0
+                if -hi != lo + 1 {{ return 1 }}
+                if (lo / 2) * 2 != lo {{ return 2 }}
+                if (lo + 1) % 3 != -1 {{ return 3 }}
+                if (all / 2) * 2 != all - 1 {{ return 4 }}
+                if all % 2 != 1 {{ return 5 }}
+                if add.wrap(hi, 1) != lo {{ return 6 }}
+                if sub.wrap(lo, 1) != hi {{ return 7 }}
+                if mul.wrap(lo, -1) != lo {{ return 8 }}
+                if add.wrap(all, 1) != zero {{ return 9 }}
+                if sub.wrap(zero, 1) != all {{ return 10 }}
+                if mul.wrap(all, 2) != all - 1 {{ return 11 }}
+                return 0
+            }}",
+            max = top - 1,
+            unsigned_max = top * 2 - 1,
+        );
+        expect_exit(&source, 0);
+    }
+}
+
+#[test]
+fn narrow_and_wide_checked_arithmetic_trap_on_overflow() {
+    for (ty, lhs, op, rhs) in [
+        ("i8", 127, "+", 1),
+        ("u8", 0, "-", 1),
+        ("i16", -32768, "-", 1),
+        ("u16", 256, "*", 256),
+        ("i64", i64::MAX, "+", 1),
+        ("i64", i64::MIN, "-", 1),
+        ("i64", 1 << 32, "*", 1 << 31),
+        ("u64", 1 << 32, "*", 1 << 32),
+    ] {
+        expect_trap(ty, lhs, op, rhs, 101);
+    }
+    expect_exit(
+        "fn main() -> i32 {
+            let all: u64 = 18446744073709551615
+            io.println(all + 1)
+            return 0
+        }",
+        101,
+    );
+    for (ty, min) in [("i8", -128), ("i16", -32768), ("i64", i64::MIN)] {
+        expect_trap(ty, min, "/", -1, 101);
+        expect_trap(ty, min, "%", -1, 101);
+        let source = format!("fn main() -> i32 {{ let x: {ty} = {min} io.println(-x) return 0 }}");
+        expect_exit(&source, 101);
+    }
+}
+
+#[test]
+fn narrow_and_wide_zero_divisors_have_a_distinct_trap() {
+    for (ty, op) in [("i8", "/"), ("u16", "%"), ("i64", "%"), ("u64", "/")] {
+        expect_trap(ty, 1, op, 0, 102);
+    }
+}
+
+#[test]
+fn bitwise_operations_and_signed_right_shifts_use_the_declared_width() {
+    for bits in [8, 16, 32, 64] {
+        let source = format!(
+            "fn main() -> i32 {{
+                let one: u{bits} = 1
+                let mask: u{bits} = 0x0f
+                let high: u{bits} = one << {last}
+                let signed: i{bits} = -5
+                if high != {top} {{ return 1 }}
+                if (high >> {last}) != one {{ return 2 }}
+                if (signed >> 1) != -3 {{ return 3 }}
+                if (signed >> {last}) != -1 {{ return 4 }}
+                if ~signed != 4 {{ return 5 }}
+                if ~mask != {complement} {{ return 6 }}
+                let mixed = high | mask
+                if (mixed & mask) != mask {{ return 7 }}
+                if (mixed ^ mask) != high {{ return 8 }}
+                return 0
+            }}",
+            last = bits - 1,
+            top = 1_i128 << (bits - 1),
+            complement = (1_i128 << bits) - 16,
+        );
+        expect_exit(&source, 0);
+    }
+}
+
+#[test]
+fn invalid_shift_counts_trap_before_the_cpu_can_mask_them() {
+    for (ty, op, count) in [
+        ("i8", "<<", -1),
+        ("u8", ">>", 8),
+        ("i16", "<<", 16),
+        ("u32", ">>", 33),
+        ("i64", ">>", -1),
+        ("u64", "<<", 64),
+        ("u64", ">>", 1 << 32),
+    ] {
+        expect_trap(ty, 1, op, count, 105);
+    }
+}
+
+#[test]
+fn mixed_width_calls_update_only_the_borrowed_array_elements() {
+    expect_program(
+        "fn edit(x: &mut i8, delta: i16, y: &mut u64, base: u64, step: i8, flag: u16) -> u64 {
+            if delta != -300 { return 1 }
+            if flag != 65535 { return 2 }
+            *x = *x + step;
+            *y = *y + base
+            return *y
+        }
+        fn main() -> i32 {
+            var bytes: [i8; 3] = [-128, -9, 127]
+            var words: [u64; 3] = [7, 0x100000000, 0xFFFFFFFFFFFFFFFF]
+            let i = words.len - 2
+            let result = edit(&mut bytes[i], -300, &mut words[i], 0x100000001, -2, 65535)
+            if result != words[1] { return 1 }
+            if bytes[0] != -128 { return 2 }
+            if bytes[2] != 127 { return 3 }
+            if words[0] != 7 { return 4 }
+            if words[2] != 18446744073709551615 { return 5 }
+            io.println(bytes[1])
+            io.println(words[1])
+            return 0
+        }",
+        0,
+        "-11\n8589934593\n",
+    );
+}
+
+#[test]
+fn layout_queries_include_natural_padding_and_respect_packed_fields() {
+    expect_program(
+        "struct Header { kind: u8, code: u32, extra: u16 }
+        packed struct Frame { kind: u8, code: u32, extra: u16 }
+        fn main() -> i32 {
+            io.println(size_of(Header))
+            io.println(align_of(Header))
+            io.println(offset_of(Header, kind))
+            io.println(offset_of(Header, code))
+            io.println(offset_of(Header, extra))
+            io.println(size_of(Frame))
+            io.println(align_of(Frame))
+            io.println(offset_of(Frame, kind))
+            io.println(offset_of(Frame, code))
+            io.println(offset_of(Frame, extra))
+            return 0
+        }",
+        0,
+        "12\n4\n0\n4\n8\n7\n1\n0\n1\n5\n",
+    );
+}
+
+#[test]
+fn struct_fields_round_trip_through_shared_and_mutable_references() {
+    for prefix in ["", "packed "] {
+        let source = format!(
+            "{prefix}struct Header {{ kind: u8, code: u32, extra: u16 }}
+            fn set(h: &mut Header) -> i32 {{
+                h.code = h.code + 1
+                h.extra = 65535
+                return 0
+            }}
+            fn read(h: &Header) -> u32 {{ return h.code }}
+            fn main() -> i32 {{
+                var h = Header {{ kind: 1, code: 42, extra: 2 }}
+                if h.code != 42 {{ return 1 }}
+                h.kind = 255
+                h.code = 0xFFFFFFFE
+                set(&mut h)
+                io.println(h.kind)
+                io.println(read(&h))
+                io.println(h.extra)
+                return 0
+            }}"
+        );
+        expect_program(&source, 0, "255\n4294967295\n65535\n");
+    }
+}
+
+#[test]
+fn example_programs_exercise_layout_and_full_width_bitsets() {
+    expect_program(include_str!("../examples/layout.rakit"), 0,
+        "Header size in bytes\n12\nPacked header size in bytes\n7\nSequence offset in bytes\n1\nReady\ntrue\nVersion\n10\n");
+    expect_program(
+        include_str!("../examples/bitset.rakit"),
+        0,
+        "9223372036854775811\n3\n",
+    );
+}
+
+#[test]
+fn packed_fields_keep_neighbors_intact_and_initializers_run_in_source_order() {
+    expect_program(
+        "packed struct Item { start: u8, value: u64, end: u8 }
+        fn next(n: &mut u8) -> u8 { *n = *n + 1 return *n }
+        fn reset(n: &mut u64) -> i32 { *n = 0xFFFFFFFFFFFFFFFF return 0 }
+        fn main() -> i32 {
+            var n: u8 = 0
+            let raw = Item { end: next(&mut n), value: 0, start: next(&mut n) }
+            var item = raw
+            reset(&mut item.value)
+            io.println(item.start)
+            io.println(item.value)
+            io.println(item.end)
+            return 0
+        }",
+        0,
+        "2\n18446744073709551615\n1\n",
+    );
+}

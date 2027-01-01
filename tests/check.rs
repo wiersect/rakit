@@ -290,3 +290,110 @@ fn output_is_a_statement_accepting_one_literal_or_scalar() {
         .assembly()
         .contains("rakit_write"));
 }
+
+#[test]
+fn integer_literals_cannot_silently_truncate_or_change_signedness() {
+    for (expr, reason) in [
+        ("let x: i8 = 0xff", "does not fit in i8"),
+        ("let x: i8 = -129", "does not fit in i8"),
+        ("let x: u8 = 256", "does not fit in u8"),
+        ("let x: i16 = -32769", "does not fit in i16"),
+        ("let x: u16 = 0x10000", "does not fit in u16"),
+        ("let x: i64 = 0x8000000000000000", "does not fit in i64"),
+        ("let x: i64 = -9223372036854775809", "does not fit in i64"),
+        ("let x: u64 = 0x10000000000000000", "64-bit"),
+        ("let x: u8 = 1 let y: u16 = x", "expected u16, found u8"),
+        ("let x: i64 = -1 let y: u64 = x", "expected u64, found i64"),
+        (
+            "let a: u8 = 1 let b: i8 = 2 let c = a | b",
+            "expected u8, found i8",
+        ),
+        ("let x = true ^ false", "requires integer operands"),
+        ("let x = ~true", "found bool"),
+    ] {
+        reject_body(expr, reason);
+    }
+}
+
+#[test]
+fn literal_width_flows_through_bitwise_expressions_and_field_reads() {
+    let ir = compile(
+        "struct Bits { mask: u64, delta: i8 }
+        fn main() -> i32 {
+            let bits = Bits { delta: -128, mask: 0xFFFFFFFFFFFFFFFF }
+            if 0x8000000000000000 & bits.mask == 0 { return 1 }
+            if -128 != bits.delta { return 2 }
+            return 0
+        }",
+    )
+    .unwrap()
+    .ir();
+    assert!(ir.contains("u64 = const 18446744073709551615"));
+    assert!(ir.contains("u64 = BitAnd"));
+    assert!(ir.contains("i8 = const -128"));
+}
+
+fn reject_struct(body: &str, reason: &str) {
+    rejects(
+        &format!(
+            "struct Item {{ x: u8, y: u64 }}
+        struct Other {{ x: u8, y: u64 }}
+        fn main() -> i32 {{ var a = Item {{ x: 1, y: 2 }} {body} return 0 }}"
+        ),
+        reason,
+    );
+}
+
+#[test]
+fn structs_have_nominal_types_and_require_complete_initialization() {
+    for (body, reason) in [
+        ("let b = Item { x: 0 }", "missing field 'y'"),
+        ("let b = Item { x: 1, x: 2, y: 3 }", "duplicate initializer"),
+        ("let b = Item { x: 0, z: 1 }", "unknown field 'z'"),
+        ("let b = Item { x: 256, y: 0 }", "does not fit in u8"),
+        ("let b: Other = a", "expected Other, found Item"),
+        ("let b: &Other = &a", "expected &Other, found &Item"),
+        ("let b = a.z", "unknown field 'z'"),
+        ("a.x = a.y", "expected u8, found u64"),
+        (
+            "let value = offset_of(Item, missing)",
+            "unknown field 'missing'",
+        ),
+        (
+            "let value = 1 let q = value.x",
+            "field access requires a struct",
+        ),
+    ] {
+        reject_struct(body, reason);
+    }
+}
+
+#[test]
+fn field_borrows_and_struct_moves_protect_the_whole_owner() {
+    for (body, reason) in [
+        ("let x = &a.x a.y = 99", "shared binding"),
+        ("let x = &mut a.x let y = &mut a.y", "exclusive borrow"),
+        ("let q = &a q.x = 0", "shared struct reference"),
+        ("let q = &mut a let t = &q.x q.y = 1", "shared binding"),
+        ("let b = a let q = a.x", "moved struct"),
+        ("let p = &a.x let b = a", "shared binding"),
+        ("if true { let b = a } let p = &a", "moved struct"),
+        ("while false { let b = a }", "outer struct"),
+    ] {
+        reject_struct(body, reason);
+    }
+    rejects(
+        "struct Item { x: u32 } fn f(a: Item) -> i32 { return 0 } fn main() -> i32 { return 0 }",
+        "pass a struct by reference",
+    );
+}
+
+#[test]
+fn reusing_a_mutable_struct_reference_in_one_call_is_rejected() {
+    rejects(
+        "struct S { field: u8 }
+        fn f(a: &mut S, b: &mut S) -> i32 { return 0 }
+        fn main() -> i32 { var s = S { field: 1 } let r = &mut s return f(r, r) }",
+        "exclusive borrow",
+    );
+}

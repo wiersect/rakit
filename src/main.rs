@@ -12,7 +12,7 @@ Usage: rakitc [OPTIONS] <FILE.rakit>
 By default, build a Linux x86-64 executable beside the source file.
 
   --check             Check the program without writing output
-  --emit ir|asm|exe   Emit typed IR, NASM assembly, or a native executable
+  --emit MODE         Output layout, ir, asm, or exe (default)
   -o PATH             Set the output path (text defaults to standard output)
   -h, --help          Print this help
   -V, --version       Print the compiler version";
@@ -20,6 +20,7 @@ By default, build a Linux x86-64 executable beside the source file.
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
     Check,
+    Layout,
     Ir,
     Asm,
     Exe,
@@ -61,10 +62,11 @@ fn run() -> Result<(), String> {
                     Mode::Check
                 } else {
                     match args.next().as_deref().and_then(OsStr::to_str) {
+                        Some("layout") => Mode::Layout,
                         Some("ir") => Mode::Ir,
                         Some("asm") => Mode::Asm,
                         Some("exe") => Mode::Exe,
-                        _ => return Err("error: --emit expects ir, asm, or exe".into()),
+                        _ => return Err("error: --emit expects layout, ir, asm, or exe".into()),
                     }
                 });
             }
@@ -102,6 +104,7 @@ fn run() -> Result<(), String> {
     let contents = match mode {
         Mode::Check => return Ok(()),
         Mode::Ir => program.ir(),
+        Mode::Layout => program.layout(),
         Mode::Asm | Mode::Exe => program.assembly(),
     };
     let implicit = mode == Mode::Exe && output.is_none();

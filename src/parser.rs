@@ -1,4 +1,8 @@
-use crate::ast::{Binary, Expr, ExprKind, Function, Name, Scalar, Stmt, StmtKind, Type, Unary};
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{
+    Binary, Expr, ExprKind, Function, Module, Name, Scalar, Stmt, StmtKind, StructDef, Type, Unary,
+};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::lexer::{self, Kind, Token};
 
@@ -6,20 +10,55 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 const MAX_DEPTH: usize = 64;
 const MAX_ARRAY_LENGTH: usize = 65_536;
 
-pub fn parse(source: &str) -> Result<Vec<Function>> {
+pub fn parse(source: &str) -> Result<Module> {
+    let tokens = lexer::lex(source)?;
+    // Collect struct names in source order so signatures and literals can use
+    // types declared later. Comments and text literals never produce keywords.
+    let mut types = HashMap::new();
+    for pair in tokens.windows(2) {
+        let name = pair[1];
+        if pair[0].text == "struct" && name.kind == Kind::Name {
+            let index = types.len();
+            if types.insert(name.text, index).is_some() {
+                return Err(Diagnostic::new(
+                    name.span,
+                    format!("duplicate struct '{}'", name.text),
+                ));
+            }
+        }
+    }
     let mut parser = Parser {
-        tokens: lexer::lex(source)?,
+        tokens,
+        types,
         pos: 0,
     };
     let mut functions = Vec::new();
+    let mut structs = Vec::new();
     while parser.current().kind != Kind::Eof {
-        functions.push(parser.function()?);
+        match parser.current().text {
+            "fn" => functions.push(parser.function()?),
+            "packed" | "struct" => {
+                let def = parser.structure()?;
+                if parser.types.get(def.name.text.as_str()) != Some(&structs.len()) {
+                    return Err(Diagnostic::new(
+                        def.name.span,
+                        "invalid struct declaration order",
+                    ));
+                }
+                structs.push(def);
+            }
+            _ => return Err(parser.expected("a function or struct declaration")),
+        }
     }
-    Ok(functions)
+    if parser.types.len() != structs.len() {
+        return Err(parser.expected("a top-level struct definition"));
+    }
+    Ok(Module { structs, functions })
 }
 
 struct Parser<'s> {
     tokens: Vec<Token<'s>>,
+    types: HashMap<&'s str, usize>,
     pos: usize,
 }
 
@@ -70,17 +109,40 @@ impl<'s> Parser<'s> {
         })
     }
 
+    fn scalar(&mut self) -> Result<Scalar> {
+        let scalar = match self.current().text {
+            "i8" => Scalar::I8,
+            "u8" => Scalar::U8,
+            "i16" => Scalar::I16,
+            "u16" => Scalar::U16,
+            "i32" => Scalar::I32,
+            "u32" => Scalar::U32,
+            "i64" => Scalar::I64,
+            "u64" => Scalar::U64,
+            "bool" => Scalar::Bool,
+            _ => return Err(self.expected("a scalar type (an integer or `bool`)")),
+        };
+        self.pos += 1;
+        Ok(scalar)
+    }
+
     fn ty(&mut self) -> Result<Type> {
         let borrowed = self.take("&");
         let mutable = borrowed && self.take("mut");
+        if self.current().kind == Kind::Name {
+            let token = self.current();
+            let &id = self.types.get(token.text).ok_or_else(|| {
+                Diagnostic::new(token.span, format!("unknown type '{}'", token.text))
+            })?;
+            self.pos += 1;
+            return Ok(if borrowed {
+                Type::StructRef(id, mutable)
+            } else {
+                Type::Struct(id)
+            });
+        }
         let array = self.take("[");
-        let scalar = match self.current().text {
-            "i32" => Scalar::I32,
-            "u32" => Scalar::U32,
-            "bool" => Scalar::Bool,
-            _ => return Err(self.expected("a scalar type (`i32`, `u32`, or `bool`)")),
-        };
-        self.pos += 1;
+        let scalar = self.scalar()?;
         if array {
             self.expect(";")?;
             let size = self.current();
@@ -146,6 +208,40 @@ impl<'s> Parser<'s> {
         })
     }
 
+    fn structure(&mut self) -> Result<StructDef> {
+        let packed = self.take("packed");
+        self.expect("struct")?;
+        let name = self.name()?;
+        self.expect("{")?;
+        if self.current().text == "}" {
+            return Err(self.expected("at least one struct field"));
+        }
+        let mut seen = HashSet::new();
+        let fields = self.list("}", |p| {
+            let token = p.current();
+            let field = p.name()?;
+            if token.text == "len" {
+                return Err(Diagnostic::new(
+                    token.span,
+                    "field name 'len' is reserved for array lengths",
+                ));
+            }
+            if !seen.insert(token.text) {
+                return Err(Diagnostic::new(
+                    token.span,
+                    format!("duplicate field '{}'", token.text),
+                ));
+            }
+            p.expect(":")?;
+            Ok((field, p.scalar()?))
+        })?;
+        Ok(StructDef {
+            name,
+            packed,
+            fields,
+        })
+    }
+
     fn block(&mut self, depth: usize) -> Result<Vec<Stmt>> {
         if depth > MAX_DEPTH {
             return Err(Diagnostic::new(
@@ -191,6 +287,7 @@ impl<'s> Parser<'s> {
         if token.text == "io"
             && self.tokens[self.pos + 1].text == "."
             && self.tokens[self.pos + 2].text == "println"
+            && self.tokens[self.pos + 3].text == "("
         {
             self.pos += 3;
             self.expect("(")?;
@@ -235,7 +332,7 @@ impl<'s> Parser<'s> {
         if self.take("=") {
             if !matches!(
                 target.kind,
-                ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Deref(_)
+                ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Deref(_) | ExprKind::Field(..)
             ) {
                 return Err(Diagnostic::new(target.span, "invalid assignment target"));
             }
@@ -274,9 +371,12 @@ impl<'s> Parser<'s> {
                 kind = ExprKind::Index(base, Box::new(index));
             } else {
                 self.expect(".")?;
-                self.expect("len")?;
                 height += 1;
-                kind = ExprKind::Len(base);
+                kind = if self.take("len") {
+                    ExprKind::Len(base)
+                } else {
+                    ExprKind::Field(base, self.name()?)
+                };
             }
             if depth + height > MAX_DEPTH {
                 return Err(expression_limit(self.span_from(start)));
@@ -332,13 +432,14 @@ impl<'s> Parser<'s> {
                 }
                 Ok((ExprKind::Array(items), height))
             }
-            "-" | "!" | "*" | "&" => {
+            "-" | "!" | "~" | "*" | "&" => {
                 let mutable = token.text == "&" && self.take("mut");
-                let (arg, height) = self.expr(5, depth + 1)?;
+                let (arg, height) = self.expr(9, depth + 1)?;
                 let arg = Box::new(arg);
                 let kind = match token.text {
                     "-" => ExprKind::Unary(Unary::Neg, arg),
                     "!" => ExprKind::Unary(Unary::Not, arg),
+                    "~" => ExprKind::Unary(Unary::BitNot, arg),
                     "*" => ExprKind::Deref(arg),
                     _ => ExprKind::Borrow(mutable, arg),
                 };
@@ -346,7 +447,16 @@ impl<'s> Parser<'s> {
             }
             "true" | "false" => Ok((ExprKind::Bool(token.text == "true"), 1)),
             _ if token.kind == Kind::Integer => {
-                let value = token.text.parse().map_err(|_| {
+                let value = if let Some(hex) = token
+                    .text
+                    .strip_prefix("0x")
+                    .or_else(|| token.text.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16)
+                } else {
+                    token.text.parse()
+                }
+                .map_err(|_| {
                     Diagnostic::new(
                         token.span,
                         "integer literal exceeds the 64-bit unsigned range",
@@ -373,7 +483,46 @@ impl<'s> Parser<'s> {
     }
 
     fn named_expr(&mut self, name: Token<'s>, depth: usize) -> Result<(ExprKind, usize)> {
-        let wrap = if self.current().text == "." && self.tokens[self.pos + 1].text == "wrap" {
+        // A field followed by a colon disambiguates literals from conditionals
+        // such as `if flag { work() }` and ordinary following blocks.
+        if self.current().text == "{"
+            && self.tokens[self.pos + 1].kind == Kind::Name
+            && self.tokens[self.pos + 2].text == ":"
+        {
+            let &id = self.types.get(name.text).ok_or_else(|| {
+                Diagnostic::new(name.span, format!("unknown struct '{}'", name.text))
+            })?;
+            self.pos += 1;
+            let mut height = 1;
+            let fields = self.list("}", |p| {
+                let field = p.name()?;
+                p.expect(":")?;
+                let (value, h) = p.expr(0, depth + 1)?;
+                height = height.max(h + 1);
+                Ok((field, value))
+            })?;
+            return Ok((ExprKind::Struct(id, fields), height));
+        }
+        if matches!(name.text, "size_of" | "align_of" | "offset_of") && self.current().text == "(" {
+            if let Some(&id) = self.types.get(self.tokens[self.pos + 1].text) {
+                self.pos += 2;
+                let kind = match name.text {
+                    "size_of" => ExprKind::SizeOf(id),
+                    "align_of" => ExprKind::AlignOf(id),
+                    _ => {
+                        self.expect(",")?;
+                        ExprKind::OffsetOf(id, self.name()?)
+                    }
+                };
+                self.take(",");
+                self.expect(")")?;
+                return Ok((kind, 1));
+            }
+        }
+        let wrap = if self.current().text == "."
+            && self.tokens[self.pos + 1].text == "wrap"
+            && self.tokens[self.pos + 2].text == "("
+        {
             self.pos += 2;
             Some(match name.text {
                 "add" => Binary::WrapAdd,
@@ -445,11 +594,16 @@ fn infix(text: &str) -> Option<(Binary, u8)> {
         "<=" => (Le, 2),
         ">" => (Gt, 2),
         ">=" => (Ge, 2),
-        "+" => (Add, 3),
-        "-" => (Sub, 3),
-        "*" => (Mul, 4),
-        "/" => (Div, 4),
-        "%" => (Rem, 4),
+        "|" => (BitOr, 3),
+        "^" => (BitXor, 4),
+        "&" => (BitAnd, 5),
+        "<<" => (Shl, 6),
+        ">>" => (Shr, 6),
+        "+" => (Add, 7),
+        "-" => (Sub, 7),
+        "*" => (Mul, 8),
+        "/" => (Div, 8),
+        "%" => (Rem, 8),
         _ => return None,
     })
 }
@@ -460,7 +614,7 @@ mod tests {
 
     fn returned(input: &str) -> Expr {
         let source = format!("fn f() -> i32 {{ return {input} }}");
-        let mut functions = parse(&source).unwrap();
+        let mut functions = parse(&source).unwrap().functions;
         let stmt = functions[0].body.pop().unwrap();
         let StmtKind::Return(expr) = stmt.kind else {
             panic!("expected a return statement")
@@ -490,13 +644,159 @@ mod tests {
     }
 
     #[test]
+    fn bitwise_precedence_distinguishes_binary_and_unary_operators() {
+        let (ordered, _) = binary(returned("a | b ^ c & d << e + ~f * g < h == i"), Binary::Eq);
+        let (bits, _) = binary(ordered, Binary::Lt);
+        let (_, xor) = binary(bits, Binary::BitOr);
+        let (_, and) = binary(xor, Binary::BitXor);
+        let (_, shift) = binary(and, Binary::BitAnd);
+        let (_, sum) = binary(shift, Binary::Shl);
+        let (_, product) = binary(sum, Binary::Add);
+        let (inverted, _) = binary(product, Binary::Mul);
+        assert!(matches!(inverted.kind, ExprKind::Unary(Unary::BitNot, _)));
+        let (left, _) = binary(returned("a << b >> c"), Binary::Shr);
+        binary(left, Binary::Shl);
+        let (call, _) = binary(returned("read(&x) & 0xff"), Binary::BitAnd);
+        assert!(matches!(call.kind, ExprKind::Call(_, args)
+            if matches!(args[0].kind, ExprKind::Borrow(false, _))));
+    }
+
+    #[test]
+    fn hex_integers_validate_digits_prefix_and_range() {
+        assert!(matches!(returned("0XfF").kind, ExprKind::Int(255)));
+        assert!(matches!(
+            returned("0xffffffffffffffff").kind,
+            ExprKind::Int(u64::MAX)
+        ));
+        for input in [
+            "0x",
+            "0Xg",
+            "0x12t",
+            "0x_1",
+            "0xf_u8",
+            "0x10u8",
+            "0x10000000000000000",
+        ] {
+            assert!(
+                parse(&format!("fn f() -> u64 {{ return {input} }}")).is_err(),
+                "{input}"
+            );
+        }
+        assert!(parse("fn f(a: &[u8; 0x10]) -> i32 { return 0 }").is_err());
+    }
+
+    #[test]
+    fn struct_types_and_layout_queries_resolve_in_declaration_order() {
+        let source = r#"
+            // struct Comment does not occupy a type index.
+            fn inspect(p: &Header, q: &mut Packet) -> i32 {
+                io.println("struct Text")
+                var value: Packet = Packet { tag: 0x10, delta: -2, }
+                q.tag = value.tag
+                let ptr = &mut value.delta
+                io.println(size_of(Packet))
+                io.println(align_of(Header))
+                return offset_of(Packet, delta)
+            }
+            struct Header { small: i8, count: u16, flag: bool, }
+            packed struct Packet { tag: u8, delta: i16 }
+            fn wide(a: i64, b: u64) -> i64 { return a }
+        "#;
+        let module = parse(source).unwrap();
+        assert_eq!(module.structs.len(), 2);
+        assert!(!module.structs[0].packed);
+        assert_eq!(module.structs[0].fields[1].1, Scalar::U16);
+        assert!(module.structs[1].packed);
+        assert_eq!(module.structs[1].name.text, "Packet");
+        assert_eq!(module.structs[1].fields[1].1, Scalar::I16);
+        let f = &module.functions[0];
+        assert_eq!(f.params[0].1, Type::StructRef(0, false));
+        assert_eq!(f.params[1].1, Type::StructRef(1, true));
+        let StmtKind::Var(_, Some(Type::Struct(1)), value) = &f.body[1].kind else {
+            panic!()
+        };
+        assert!(matches!(&value.kind, ExprKind::Struct(1, fields) if fields[0].0.text == "tag"));
+        let StmtKind::Assign(lhs, rhs) = &f.body[2].kind else {
+            panic!()
+        };
+        assert!(matches!(&lhs.kind, ExprKind::Field(_, field) if field.text == "tag"));
+        assert!(matches!(&rhs.kind, ExprKind::Field(_, field) if field.text == "tag"));
+        let StmtKind::Let(_, _, borrow) = &f.body[3].kind else {
+            panic!()
+        };
+        assert!(matches!(&borrow.kind, ExprKind::Borrow(true, arg)
+            if matches!(arg.kind, ExprKind::Field(..))));
+        assert!(matches!(
+            &f.body[4].kind,
+            StmtKind::PrintValue(Expr {
+                kind: ExprKind::SizeOf(1),
+                ..
+            })
+        ));
+        assert!(matches!(
+            &f.body[5].kind,
+            StmtKind::PrintValue(Expr {
+                kind: ExprKind::AlignOf(0),
+                ..
+            })
+        ));
+        assert!(
+            matches!(&f.body[6].kind, StmtKind::Return(Expr {kind: ExprKind::OffsetOf(1, field), ..})
+            if field.text == "delta")
+        );
+        assert_eq!(module.functions[1].params[0].1, Type::I64);
+        assert_eq!(module.functions[1].params[1].1, Type::U64);
+    }
+
+    #[test]
+    fn contextual_names_preserve_calls_fields_and_blocks() {
+        let module = parse(
+            "struct flag { wrap: u8, println: i32 }
+             fn packed(flag: bool, x: i32) -> i32 {
+                if flag { size_of(x) }
+                while flag { break }
+                var io = flag { wrap: 0, println: 0 }
+                io.println = 1
+                io.wrap = 2
+                return io.println
+             }",
+        )
+        .unwrap();
+        let body = &module.functions[0].body;
+        let StmtKind::If(_, yes, _) = &body[0].kind else {
+            panic!()
+        };
+        assert!(matches!(yes[0].kind, StmtKind::Call(_)));
+        assert!(matches!(body[3].kind, StmtKind::Assign(..)));
+        assert!(matches!(body[4].kind, StmtKind::Assign(..)));
+    }
+
+    #[test]
+    fn rejects_invalid_struct_definitions_and_unknown_types() {
+        for source in [
+            "struct A {}",
+            "struct A { len: u8 }",
+            "struct A { x: u8, x: u32 }",
+            "struct A { x: u8 } packed struct A { y: i64 }",
+            "struct A { x: &u32 }",
+            "struct A { x: [i32; 2] }",
+            "struct A { x: A }",
+            "fn f(x: &Missing) -> i32 { return 0 }",
+            "fn f() -> i32 { let x = Unknown { field: 1 } return 0 }",
+            "struct A { x: u8 } fn f() -> i32 { return offset_of(A) }",
+        ] {
+            assert!(parse(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn functions_comments_and_branches() {
         let source = "// valid UTF-8: π\r\nfn clamp(x: u32, ok: bool,) -> u32 {
             let _value2: u32 = add.wrap(x, 1,);
             if ok { return _value2 } else { return 0; }
         }
         fn main() -> i32 { let n = clamp(12, true,) return 0 }";
-        let functions = parse(source).unwrap();
+        let functions = parse(source).unwrap().functions;
         assert_eq!(functions.len(), 2);
         let f = &functions[0];
         assert_eq!(&source[f.name.span.start..f.name.span.end], "clamp");
@@ -537,7 +837,7 @@ mod tests {
             }",
         )
         .unwrap();
-        let f = &functions[0];
+        let f = &functions.functions[0];
         assert_eq!(f.params[0].1, Type::Ref(Scalar::I32, false));
         assert_eq!(f.params[1].1, Type::Ref(Scalar::U32, true));
         assert_eq!(f.params[2].1, Type::ArrayRef(Scalar::Bool, 1, false));
@@ -590,7 +890,7 @@ mod tests {
             }",
         )
         .unwrap();
-        let body = &functions[0].body;
+        let body = &functions.functions[0].body;
         let StmtKind::Block(inner) = &body[1].kind else {
             panic!("expected a scoped block")
         };
@@ -621,7 +921,7 @@ mod tests {
             }",
         )
         .unwrap();
-        let StmtKind::While(_, body) = &f[0].body[1].kind else {
+        let StmtKind::While(_, body) = &f.functions[0].body[1].kind else {
             panic!("expected a loop")
         };
         assert!(matches!(body[0].kind, StmtKind::Assign(..)));
@@ -644,7 +944,7 @@ mod tests {
             "let a = []",
             "let a = [1,,2]",
             "let x = a[]",
-            "let x = a.size",
+            "let x = a.",
             "a.len = 2",
             "a + b = 2",
             "f() = 3",
@@ -691,8 +991,10 @@ mod tests {
             format!("{}0", "[".repeat(10_000)),
             format!("a{}", "[0]".repeat(10_000)),
             format!("a{}", ".len".repeat(10_000)),
+            format!("a{}", ".field".repeat(10_000)),
+            format!("{}0", "S { x:".repeat(10_000)),
         ] {
-            let source = format!("fn f() -> i32 {{ return {expr} }}");
+            let source = format!("struct S {{ x: u8 }} fn f() -> i32 {{ return {expr} }}");
             assert!(parse(&source)
                 .unwrap_err()
                 .message

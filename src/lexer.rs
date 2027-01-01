@@ -70,22 +70,41 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                     i += 1;
                 }
                 match &source[start..i] {
-                    "fn" | "let" | "var" | "mut" | "return" | "if" | "else" | "while" | "break"
-                    | "continue" | "true" | "false" | "i32" | "u32" | "bool" => Kind::Keyword,
+                    "fn" | "struct" | "let" | "var" | "mut" | "return" | "if" | "else"
+                    | "while" | "break" | "continue" | "true" | "false" | "bool" | "i8" | "u8"
+                    | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => Kind::Keyword,
                     _ => Kind::Name,
                 }
             }
             b'0'..=b'9' => {
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                let hex = byte == b'0' && matches!(bytes.get(i), Some(b'x' | b'X'));
+                if hex {
                     i += 1;
+                    if !bytes.get(i).is_some_and(u8::is_ascii_hexdigit) {
+                        return Err(Diagnostic::new(
+                            Span::new(start, i),
+                            "expected hexadecimal digits after the prefix",
+                        ));
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
                 }
                 if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
                     return Err(Diagnostic::new(
                         Span::new(start, i + 1),
-                        "expected a decimal integer without a suffix or separators",
+                        "expected an integer without a suffix or separators",
                     ));
                 }
                 Kind::Integer
+            }
+            b'<' | b'>' if bytes.get(i) == Some(&byte) => {
+                i += 1;
+                Kind::Symbol
             }
             b'-' if bytes.get(i) == Some(&b'>') => {
                 i += 1;
@@ -98,7 +117,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 Kind::Symbol
             }
             b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')' | b'{' | b'}' | b':' | b',' | b'.'
-            | b';' | b'[' | b']' | b'&' => Kind::Symbol,
+            | b';' | b'[' | b']' | b'&' | b'|' | b'^' | b'~' => Kind::Symbol,
             _ => {
                 // Mark the entire character so diagnostics always use UTF-8 boundaries.
                 let ch = source[start..].chars().next().unwrap();

@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.2** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.3** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,7 +46,57 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.2
+## What's new in 0.0.3
+
+Rakit now supports signed and unsigned integers at 8, 16, 32 and 64 bits.
+Write hexadecimal values with `0x` and use `&`, `|`, `^`, `~`, `<<` and `>>`
+to operate on the bits of the declared type. Arithmetic checks overflow at
+that width. Negative or out-of-range shift counts exit with status 105.
+
+The [layout example](examples/layout.rakit) compares two versions of a header.
+Both contain a one-byte flag field, a four-byte sequence number and a
+two-byte length. The packed version places the sequence number immediately
+after the flags.
+
+```sh
+./bin/rakitc --emit layout examples/layout.rakit
+```
+
+```text
+Header (size 12, align 4)
+  +0  flags: u8
+  +4  sequence: u32
+  +8  length: u16
+PackedHeader (size 7, align 1)
+  +0  flags: u8
+  +1  sequence: u32
+  +5  length: u16
+```
+
+Use `size_of`, `align_of` and `offset_of` inside a program to check the
+same layout. This example extracts a version number from the high four
+bits and tests the lowest bit of a flag byte.
+
+```rakit
+packed struct Header {
+    flags: u8,
+    sequence: u32,
+    length: u16,
+}
+
+fn main() -> i32 {
+    let h = Header { flags: 0xA1, sequence: 42, length: 512 }
+    io.println(h.flags >> 4)
+    io.println(h.flags & 0x01 != 0)
+    io.println(offset_of(Header, sequence))
+    return 0
+}
+```
+
+It prints `10`, `true` and `1` on separate lines. Packed fields can be
+unaligned on x86-64. Packing preserves the target's native byte order.
+
+## Modify an array through a reference
 
 The [readings example](examples/readings.rakit) clamps four sensor readings
 to a maximum of 15. The loop lends one element at a time to a function that
@@ -137,6 +187,8 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [layout.rakit](examples/layout.rakit) | Compare struct layouts and update packed fields | 0 |
+| [bitset.rakit](examples/bitset.rakit) | Set and count bits in a 64-bit channel mask | 0 |
 | [hello.rakit](examples/hello.rakit) | Print a UTF-8 literal | 0 |
 | [readings.rakit](examples/readings.rakit) | Loop over an array, change elements by reference and print the sum | 0 |
 | [ownership.rakit](examples/ownership.rakit) | Transfer an array and scope its borrows | 32 |
@@ -153,10 +205,11 @@ rakitc [OPTIONS] <FILE.rakit>
 | Option | Behavior |
 | --- | --- |
 | `--check` | Validate types, control flow, moves and borrows without writing a file |
+| `--emit layout` | Print struct sizes, alignment and byte offsets in declaration order |
 | `--emit ir` | Print the typed intermediate representation |
 | `--emit asm` | Print NASM assembly |
 | `--emit exe` | Build a native program, the default mode |
-| `-o PATH` | Select a destination for assembly, IR or the executable |
+| `-o PATH` | Select a destination for text output or the executable |
 | `--help`, `--version` | Show usage or the compiler version |
 
 With no `-o`, an executable goes beside its source with the last `.rakit`
@@ -193,14 +246,15 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.2 supports single-file programs with scalar values, mutable
-locals, fixed arrays, scoped references, functions, recursion, branches,
+Version 0.0.3 supports single-file programs with integer and boolean values,
+mutable locals, fixed arrays, structs, scoped references, functions, recursion, branches,
 loops, and standard output. Generated programs use Linux system calls and
 require no C runtime or garbage collector.
 
 References are typed, non-null pointers to live stack storage. The compiler
-uses lexical borrow scopes and treats each array as one borrowable region.
-It rejects reference returns and moves of outer arrays inside loops.
+uses lexical borrow scopes and treats each array or struct as one borrowable
+region. It rejects reference returns and moves of outer aggregates inside
+loops. Struct fields must be scalars. Pass structs by reference to functions.
 Raw pointers, heap allocation, general string values, file input, inline
 assembly and self-hosting remain future work. See the
 [language draft](docs/language-v0.1.md) for implementation limits.

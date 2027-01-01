@@ -2,19 +2,33 @@ use crate::diagnostic::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scalar {
+    I8,
+    U8,
+    I16,
+    U16,
     I32,
     U32,
+    I64,
+    U64,
     Bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
+    I8,
+    U8,
+    I16,
+    U16,
     I32,
     U32,
+    I64,
+    U64,
     Bool,
     Array(Scalar, usize),
     Ref(Scalar, bool),
     ArrayRef(Scalar, usize, bool),
+    Struct(usize),
+    StructRef(usize, bool),
 }
 
 impl From<Scalar> for Type {
@@ -22,23 +36,77 @@ impl From<Scalar> for Type {
         match s {
             Scalar::I32 => Type::I32,
             Scalar::U32 => Type::U32,
+            Scalar::I8 => Type::I8,
+            Scalar::U8 => Type::U8,
+            Scalar::I16 => Type::I16,
+            Scalar::U16 => Type::U16,
+            Scalar::I64 => Type::I64,
+            Scalar::U64 => Type::U64,
             Scalar::Bool => Type::Bool,
         }
     }
 }
 
+impl Scalar {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::Bool => 4,
+            Self::I64 | Self::U64 => 8,
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+}
+
 impl Type {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::Array(element, n) => element.bytes().saturating_mul(n),
+            Self::Struct(_) => unreachable!("struct size requires a layout"),
+            _ if self.is_ref() => 8,
+            _ => self.scalar().unwrap().bytes(),
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        self.scalar().is_some_and(Scalar::signed)
+    }
+
+    pub fn integer(self) -> bool {
+        self != Self::Bool && self.scalar().is_some()
+    }
+
+    pub fn struct_id(self) -> Option<usize> {
+        match self {
+            Self::Struct(id) | Self::StructRef(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn scalar(self) -> Option<Scalar> {
         match self {
             Self::I32 => Some(Scalar::I32),
             Self::U32 => Some(Scalar::U32),
+            Self::I8 => Some(Scalar::I8),
+            Self::U8 => Some(Scalar::U8),
+            Self::I16 => Some(Scalar::I16),
+            Self::U16 => Some(Scalar::U16),
+            Self::I64 => Some(Scalar::I64),
+            Self::U64 => Some(Scalar::U64),
             Self::Bool => Some(Scalar::Bool),
             _ => None,
         }
     }
 
     pub fn is_ref(self) -> bool {
-        matches!(self, Self::Ref(..) | Self::ArrayRef(..))
+        matches!(
+            self,
+            Self::Ref(..) | Self::ArrayRef(..) | Self::StructRef(..)
+        )
     }
 
     pub fn len(self) -> Option<usize> {
@@ -60,6 +128,7 @@ impl Type {
 pub enum Unary {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,12 +147,30 @@ pub enum Binary {
     WrapAdd,
     WrapSub,
     WrapMul,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug)]
 pub struct Name {
     pub text: String,
     pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Module {
+    pub structs: Vec<StructDef>,
+    pub functions: Vec<Function>,
+}
+
+#[derive(Debug)]
+pub struct StructDef {
+    pub name: Name,
+    pub packed: bool,
+    pub fields: Vec<(Name, Scalar)>,
 }
 
 #[derive(Debug)]
@@ -124,6 +211,11 @@ pub struct Expr {
 
 #[derive(Debug)]
 pub enum ExprKind {
+    Struct(usize, Vec<(Name, Expr)>),
+    Field(Box<Expr>, Name),
+    SizeOf(usize),
+    AlignOf(usize),
+    OffsetOf(usize, Name),
     Array(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Len(Box<Expr>),
@@ -142,7 +234,15 @@ impl std::fmt::Display for Type {
         match *self {
             Type::I32 => f.write_str("i32"),
             Type::U32 => f.write_str("u32"),
+            Type::I8 => f.write_str("i8"),
+            Type::U8 => f.write_str("u8"),
+            Type::I16 => f.write_str("i16"),
+            Type::U16 => f.write_str("u16"),
+            Type::I64 => f.write_str("i64"),
+            Type::U64 => f.write_str("u64"),
             Type::Bool => f.write_str("bool"),
+            Type::Struct(id) => write!(f, "struct#{id}"),
+            Type::StructRef(id, m) => write!(f, "&{}struct#{id}", if m { "mut " } else { "" }),
             Type::Array(s, n) => write!(f, "[{}; {n}]", Type::from(s)),
             Type::Ref(s, m) => write!(f, "&{}{}", if m { "mut " } else { "" }, Type::from(s)),
             Type::ArrayRef(s, n, m) => {

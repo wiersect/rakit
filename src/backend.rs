@@ -1,23 +1,47 @@
 //! Linux x86-64 code generation for NASM. Each IR slot has a stable stack
 //! address, so a call can clobber all caller-saved registers at once.
 
+mod arithmetic;
 mod output;
 
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::ast::{Binary, Type, Unary};
+use crate::ast::Type;
 use crate::ir::{Function, Inst, Slot};
+use crate::layout::Layout;
 
-fn argument_register(index: usize, ty: Type) -> &'static str {
-    if ty.is_ref() {
-        ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][index]
-    } else {
-        ["edi", "esi", "edx", "ecx", "r8d", "r9d"][index]
+fn accumulator(ty: Type) -> &'static str {
+    match ty.bytes() {
+        1 => "al",
+        2 => "ax",
+        4 => "eax",
+        8 => "rax",
+        _ => unreachable!(),
     }
 }
 
-pub fn emit(functions: &[Function]) -> String {
+fn count(ty: Type) -> &'static str {
+    match ty.bytes() {
+        1 => "cl",
+        2 => "cx",
+        4 => "ecx",
+        8 => "rcx",
+        _ => unreachable!(),
+    }
+}
+
+fn argument_register(index: usize, ty: Type) -> &'static str {
+    match ty.bytes() {
+        1 => ["dil", "sil", "dl", "cl", "r8b", "r9b"][index],
+        2 => ["di", "si", "dx", "cx", "r8w", "r9w"][index],
+        4 => ["edi", "esi", "edx", "ecx", "r8d", "r9d"][index],
+        8 => ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][index],
+        _ => unreachable!(),
+    }
+}
+
+pub fn emit(functions: &[Function], layouts: &[Layout]) -> String {
     let mut out = String::from(
         r#"bits 64
 section .text
@@ -34,6 +58,10 @@ rakit_overflow:
 
 rakit_bounds:
     mov edi, 103
+    jmp rakit_exit
+
+rakit_shift:
+    mov edi, 105
     jmp rakit_exit
 
 rakit_div_zero:
@@ -60,48 +88,80 @@ rakit_exit:
         .collect();
     let mut output = output::Output::default();
     for f in functions {
-        emit_function(&mut out, f, &symbols, &mut output);
+        emit_function(&mut out, f, layouts, &symbols, &mut output);
     }
     output.finish(&mut out);
     out.push_str("\nsection .note.GNU-stack noalloc noexec nowrite progbits\n");
     out
 }
 
-// Offsets grow down from rbp. Each offset locates the lowest address of its
-// slot, so element i of an inline array lives at rbp - offset + 4 * i.
-fn slot_offsets(slots: &[Type]) -> impl Iterator<Item = usize> + '_ {
+// Offsets grow down from rbp. Each offset locates the lowest address of
+// its slot. Fields and array elements then run toward higher addresses.
+fn slot_offsets<'a>(slots: &'a [Type], layouts: &'a [Layout]) -> impl Iterator<Item = usize> + 'a {
     slots.iter().scan(0usize, |used, &ty| {
-        *used = match ty {
-            Type::Array(_, len) => used.saturating_add(len.saturating_mul(4)),
-            _ if ty.is_ref() => used
-                .checked_next_multiple_of(8)
-                .unwrap_or(usize::MAX)
-                .saturating_add(8),
-            _ => used.saturating_add(4),
+        let (size, alignment) = match ty {
+            Type::Struct(id) => (layouts[id].size, layouts[id].align),
+            Type::Array(s, _) => (ty.bytes(), s.bytes()),
+            _ => (ty.bytes(), ty.bytes()),
         };
+        *used = used
+            .saturating_add(size)
+            .checked_next_multiple_of(alignment)
+            .unwrap_or(usize::MAX);
         Some(*used)
     })
 }
 
 // The checker queries this before code generation. If the size arithmetic
 // overflows, report a frame that will always exceed its limit.
-pub fn frame_size(slots: &[Type]) -> usize {
-    slot_offsets(slots)
+pub fn frame_size(slots: &[Type], layouts: &[Layout]) -> usize {
+    slot_offsets(slots, layouts)
         .last()
         .unwrap_or(0)
         .checked_next_multiple_of(16)
         .unwrap_or(usize::MAX)
 }
 
+fn constant(out: &mut String, ty: Type, dst: usize, bits: u64) {
+    // Only register destinations accept arbitrary 64-bit immediates.
+    if ty.bytes() == 8 {
+        writeln!(out, "    mov rax, {bits}\n    mov [rbp - {dst}], rax").unwrap();
+        return;
+    }
+    let size = match ty.bytes() {
+        1 => "byte",
+        2 => "word",
+        4 => "dword",
+        _ => unreachable!(),
+    };
+    let shift = 64 - ty.bytes() * 8;
+    let value = if ty.signed() {
+        ((bits << shift) as i64) >> shift
+    } else {
+        ((bits << shift) >> shift) as i64
+    };
+    writeln!(out, "    mov {size} [rbp - {dst}], {value}").unwrap();
+}
+
+fn copy_scalar(out: &mut String, ty: Type, src: usize, dst: usize) {
+    let a = accumulator(ty);
+    writeln!(
+        out,
+        "    mov {a}, [rbp - {src}]\n    mov [rbp - {dst}], {a}"
+    )
+    .unwrap();
+}
+
 fn emit_function(
     out: &mut String,
     f: &Function,
+    layouts: &[Layout],
     symbols: &HashMap<&str, String>,
     output: &mut output::Output,
 ) {
     // The return address and the saved frame pointer take 16 bytes together.
-    let frame = frame_size(&f.slots);
-    let offsets: Vec<_> = slot_offsets(&f.slots).collect();
+    let frame = frame_size(&f.slots, layouts);
+    let offsets: Vec<_> = slot_offsets(&f.slots, layouts).collect();
     let offset = |slot: Slot| offsets[slot];
     writeln!(out, "\n{}:", symbols[f.name.as_str()]).unwrap();
     out.push_str("    push rbp\n    mov rbp, rsp\n");
@@ -115,23 +175,29 @@ fn emit_function(
 
     for (index, inst) in f.body.iter().enumerate() {
         match *inst {
-            Inst::Const(dst, bits) => {
-                let value = match f.slots[dst] {
-                    Type::I32 => i64::from(bits as i32),
-                    _ => i64::from(bits),
-                };
-                writeln!(out, "    mov dword [rbp - {}], {value}", offset(dst)).unwrap();
-            }
-            Inst::Copy(dst, src) => {
-                writeln!(out, "    mov eax, [rbp - {}]", offset(src)).unwrap();
-                writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
-            }
+            Inst::Const(dst, bits) => constant(out, f.slots[dst], offset(dst), bits),
+            Inst::Copy(dst, src) => copy_scalar(out, f.slots[src], offset(src), offset(dst)),
             Inst::InitArray(dst, ref values) => {
+                let stride = f.slots[dst].element().unwrap().bytes();
                 for (i, &src) in values.iter().enumerate() {
-                    let element = offset(dst) - i * 4;
-                    writeln!(out, "    mov eax, [rbp - {}]", offset(src)).unwrap();
-                    writeln!(out, "    mov [rbp - {element}], eax").unwrap();
+                    copy_scalar(out, f.slots[src], offset(src), offset(dst) - i * stride);
                 }
+            }
+            Inst::InitStruct(dst, ref fields) => {
+                for &(field, src) in fields {
+                    copy_scalar(out, f.slots[src], offset(src), offset(dst) - field);
+                }
+            }
+            Inst::FieldAddr(dst, base, field) => {
+                if f.slots[base].is_ref() {
+                    writeln!(out, "    mov rax, [rbp - {}]", offset(base)).unwrap();
+                    if field != 0 {
+                        writeln!(out, "    add rax, {field}").unwrap();
+                    }
+                } else {
+                    writeln!(out, "    lea rax, [rbp - {}]", offset(base) - field).unwrap();
+                }
+                writeln!(out, "    mov [rbp - {}], rax", offset(dst)).unwrap();
             }
             Inst::Address(dst, base) => {
                 writeln!(out, "    lea rax, [rbp - {}]", offset(base)).unwrap();
@@ -147,32 +213,36 @@ fn emit_function(
                 writeln!(out, "    cmp eax, {len}\n    jae rakit_bounds").unwrap();
                 let op = if ty.is_ref() { "mov" } else { "lea" };
                 writeln!(out, "    {op} rcx, [rbp - {}]", offset(base)).unwrap();
-                out.push_str("    lea rax, [rcx + rax * 4]\n");
+                let stride = ty.element().unwrap().bytes();
+                writeln!(out, "    lea rax, [rcx + rax * {stride}]").unwrap();
                 writeln!(out, "    mov [rbp - {}], rax", offset(dst)).unwrap();
             }
             Inst::Load(dst, ptr) => {
+                let a = accumulator(f.slots[dst]);
                 writeln!(out, "    mov rax, [rbp - {}]", offset(ptr)).unwrap();
-                out.push_str("    mov eax, [rax]\n");
-                writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
+                writeln!(out, "    mov {a}, [rax]").unwrap();
+                writeln!(out, "    mov [rbp - {}], {a}", offset(dst)).unwrap();
             }
             Inst::Store(ptr, value) => {
+                let c = count(f.slots[value]);
                 writeln!(out, "    mov rax, [rbp - {}]", offset(ptr)).unwrap();
-                writeln!(out, "    mov ecx, [rbp - {}]", offset(value)).unwrap();
-                out.push_str("    mov [rax], ecx\n");
+                writeln!(out, "    mov {c}, [rbp - {}]", offset(value)).unwrap();
+                writeln!(out, "    mov [rax], {c}").unwrap();
             }
             Inst::Unary(dst, op, operand) => {
-                writeln!(out, "    mov eax, [rbp - {}]", offset(operand)).unwrap();
-                match op {
-                    Unary::Neg => out.push_str("    neg eax\n    jo rakit_overflow\n"),
-                    Unary::Not => out.push_str("    xor eax, 1\n"),
-                }
-                writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
+                let ty = f.slots[operand];
+                let a = accumulator(ty);
+                writeln!(out, "    mov {a}, [rbp - {}]", offset(operand)).unwrap();
+                arithmetic::unary(out, op, ty);
+                writeln!(out, "    mov [rbp - {}], {a}", offset(dst)).unwrap();
             }
             Inst::Binary(dst, op, left, right) => {
-                writeln!(out, "    mov eax, [rbp - {}]", offset(left)).unwrap();
-                writeln!(out, "    mov ecx, [rbp - {}]", offset(right)).unwrap();
-                emit_binary(out, op, f.slots[left] == Type::I32, index);
-                writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
+                let ty = f.slots[left];
+                writeln!(out, "    mov {}, [rbp - {}]", accumulator(ty), offset(left)).unwrap();
+                writeln!(out, "    mov {}, [rbp - {}]", count(ty), offset(right)).unwrap();
+                arithmetic::binary(out, op, ty, index);
+                let result = accumulator(f.slots[dst]);
+                writeln!(out, "    mov [rbp - {}], {result}", offset(dst)).unwrap();
             }
             Inst::Call(dst, ref callee, ref args) => {
                 for (i, &arg) in args.iter().enumerate() {
@@ -180,12 +250,14 @@ fn emit_function(
                     writeln!(out, "    mov {reg}, [rbp - {}]", offset(arg)).unwrap();
                 }
                 writeln!(out, "    call {}", symbols[callee.as_str()]).unwrap();
-                writeln!(out, "    mov [rbp - {}], eax", offset(dst)).unwrap();
+                let result = accumulator(f.slots[dst]);
+                writeln!(out, "    mov [rbp - {}], {result}", offset(dst)).unwrap();
             }
             Inst::PrintText(ref text) => output.text(out, text),
             Inst::PrintValue(slot) => output.value(out, f.slots[slot], offset(slot)),
             Inst::Return(src) => {
-                writeln!(out, "    mov eax, [rbp - {}]", offset(src)).unwrap();
+                let result = accumulator(f.slots[src]);
+                writeln!(out, "    mov {result}, [rbp - {}]", offset(src)).unwrap();
                 out.push_str("    leave\n    ret\n");
             }
             Inst::JumpIfFalse(cond, label) => {
@@ -195,64 +267,6 @@ fn emit_function(
             Inst::Jump(label) => writeln!(out, "    jmp .block{label}").unwrap(),
             Inst::Mark(label) => writeln!(out, ".block{label}:").unwrap(),
         }
-    }
-}
-
-// Both operands arrive in eax and ecx. Leave the result in eax.
-fn emit_binary(out: &mut String, op: Binary, signed: bool, index: usize) {
-    use Binary::*;
-    let instruction = match op {
-        Add | WrapAdd => "add eax, ecx",
-        Sub | WrapSub => "sub eax, ecx",
-        // The low half of a product is the same for either signedness.
-        WrapMul => "imul eax, ecx",
-        Mul if signed => "imul eax, ecx",
-        Mul => "mul ecx",
-        Div | Rem => return emit_division(out, op, signed, index),
-        Eq => "sete al",
-        Ne => "setne al",
-        Lt if signed => "setl al",
-        Le if signed => "setle al",
-        Gt if signed => "setg al",
-        Ge if signed => "setge al",
-        Lt => "setb al",
-        Le => "setbe al",
-        Gt => "seta al",
-        Ge => "setae al",
-    };
-    if op.is_comparison() {
-        writeln!(
-            out,
-            "    cmp eax, ecx\n    {instruction}\n    movzx eax, al"
-        )
-        .unwrap();
-        return;
-    }
-    writeln!(out, "    {instruction}").unwrap();
-    if matches!(op, Add | Sub | Mul) {
-        // Signed arithmetic sets OF on overflow. Unsigned arithmetic uses CF.
-        out.push_str(if signed {
-            "    jo rakit_overflow\n"
-        } else {
-            "    jc rakit_overflow\n"
-        });
-    }
-}
-
-fn emit_division(out: &mut String, op: Binary, signed: bool, index: usize) {
-    out.push_str("    test ecx, ecx\n    jz rakit_div_zero\n");
-    if signed {
-        // Guard the only nonzero-divisor case where idiv would fault.
-        out.push_str("    cmp eax, 0x80000000\n");
-        writeln!(out, "    jne .divide{index}").unwrap();
-        out.push_str("    cmp ecx, -1\n    je rakit_overflow\n");
-        writeln!(out, ".divide{index}:").unwrap();
-        out.push_str("    cdq\n    idiv ecx\n");
-    } else {
-        out.push_str("    xor edx, edx\n    div ecx\n");
-    }
-    if op == Binary::Rem {
-        out.push_str("    mov eax, edx\n");
     }
 }
 
@@ -296,13 +310,13 @@ mod tests {
             Type::U32,
         ];
         assert_eq!(
-            slot_offsets(&slots).collect::<Vec<_>>(),
+            slot_offsets(&slots, &[]).collect::<Vec<_>>(),
             [4, 16, 28, 40, 44]
         );
-        assert_eq!(frame_size(&slots), 48);
-        assert_eq!(frame_size(&[]), 0);
+        assert_eq!(frame_size(&slots, &[]), 48);
+        assert_eq!(frame_size(&[], &[]), 0);
         assert_eq!(
-            frame_size(&[Type::Array(Scalar::I32, usize::MAX)]),
+            frame_size(&[Type::Array(Scalar::I32, usize::MAX)], &[]),
             usize::MAX
         );
     }
@@ -320,5 +334,63 @@ mod tests {
         let check = asm.find("cmp eax, 2\n    jae rakit_bounds").unwrap();
         let access = asm.find("lea rax, [rcx + rax * 4]").unwrap();
         assert!(check < access);
+    }
+
+    #[test]
+    fn natural_alignment_and_packed_structs_share_one_frame() {
+        use crate::ast::{Name, StructDef};
+        use crate::layout::Layout;
+        use crate::Span;
+
+        let name = |s: &str| Name {
+            text: s.to_owned(),
+            span: Span::new(0, 0),
+        };
+        let layout = |packed| {
+            Layout::new(&StructDef {
+                name: name("Record"),
+                packed,
+                fields: vec![(name("tag"), Scalar::U8), (name("bits"), Scalar::U64)],
+            })
+            .unwrap()
+        };
+        let layouts = [layout(false), layout(true)];
+        let slots = [
+            Type::U8,
+            Type::Struct(1),
+            Type::Struct(0),
+            Type::Array(Scalar::I16, 3),
+            Type::StructRef(0, false),
+            Type::U64,
+        ];
+        assert_eq!(
+            slot_offsets(&slots, &layouts).collect::<Vec<_>>(),
+            [1, 10, 32, 38, 48, 56]
+        );
+        assert_eq!(frame_size(&slots, &layouts), 64);
+    }
+
+    #[test]
+    fn shift_counts_are_checked_before_narrowing_to_cl() {
+        let asm = compile(
+            "fn shift(value: i64, count: i64) -> i64 { return value >> count }
+             fn main() -> i32 { return 0 }",
+        )
+        .unwrap()
+        .assembly();
+        assert!(asm.contains("cmp rcx, 64\n    jae rakit_shift\n    sar rax, cl"));
+    }
+
+    #[test]
+    fn byte_remainders_come_from_ah_after_a_guarded_division() {
+        let asm = compile(
+            "fn remainder(value: i8, divisor: i8) -> i8 { return value % divisor }
+             fn main() -> i32 { return 0 }",
+        )
+        .unwrap()
+        .assembly();
+        assert!(asm.contains("test cl, cl\n    jz rakit_div_zero"));
+        assert!(asm.contains("cmp cl, -1\n    je rakit_overflow"));
+        assert!(asm.contains("cbw\n    idiv cl\n    mov al, ah"));
     }
 }

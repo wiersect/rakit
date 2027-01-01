@@ -1,0 +1,34 @@
+// The same fields take 12 bytes with natural alignment and 7 when packed.
+struct Header {
+    flags: u8,
+    sequence: u32,
+    length: u16,
+}
+
+packed struct PackedHeader {
+    flags: u8,
+    sequence: u32,
+    length: u16,
+}
+
+fn mark_ready(header: &mut PackedHeader) -> i32 {
+    header.flags = header.flags | 0x01
+    return 0
+}
+
+fn main() -> i32 {
+    var h = PackedHeader { flags: 0xA0, sequence: 42, length: 512 }
+    mark_ready(&mut h)
+
+    io.println("Header size in bytes")
+    io.println(size_of(Header))
+    io.println("Packed header size in bytes")
+    io.println(size_of(PackedHeader))
+    io.println("Sequence offset in bytes")
+    io.println(offset_of(PackedHeader, sequence))
+    io.println("Ready")
+    io.println(h.flags & 0x01 != 0)
+    io.println("Version")
+    io.println(h.flags >> 4)
+    return 0
+}
