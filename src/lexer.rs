@@ -103,7 +103,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 }
                 Kind::Integer
             }
-            b'<' | b'>' | b'.' if bytes.get(i) == Some(&byte) => {
+            b'<' | b'>' | b'.' | b'&' | b'|' if bytes.get(i) == Some(&byte) => {
                 i += 1;
                 Kind::Symbol
             }
@@ -186,6 +186,23 @@ mod tests {
         assert_eq!(
             spellings,
             ["data", "[", "0x1", "..", "data", ".", "len", "]", "[", "..", "]", ""]
+        );
+        for token in tokens {
+            assert_eq!(&source[token.span.start..token.span.end], token.text);
+        }
+    }
+
+    #[test]
+    fn logical_operators_require_adjacent_symbols() {
+        let source = "x&&y||z & &mut p | | q &&& |||";
+        let tokens = lex(source).unwrap();
+        let spellings: Vec<_> = tokens.iter().map(|token| token.text).collect();
+        assert_eq!(
+            spellings,
+            [
+                "x", "&&", "y", "||", "z", "&", "&", "mut", "p", "|", "|", "q", "&&", "&", "||",
+                "|", ""
+            ]
         );
         for token in tokens {
             assert_eq!(&source[token.span.start..token.span.end], token.text);

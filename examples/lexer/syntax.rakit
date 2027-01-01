@@ -1,0 +1,283 @@
+import tags as t
+import std.math
+
+// Each parser consumes a prefix of the token stream. On failure, pos
+// identifies the first unexpected token or the end of the input.
+pub struct Cursor {
+    pos: i32,
+    height: i32,
+    form: u8,
+    limit: bool,
+}
+
+const MAX_DEPTH: i32 = 64
+const VALUE: u8 = 0
+const PLACE: u8 = 1
+const CALL: u8 = 2
+
+fn at(k: &[u8], i: i32) -> u8 {
+    if i >= k.len { return t.END }
+    return k[i]
+}
+
+fn take(k: &[u8], p: &mut Cursor, want: u8) -> bool {
+    if at(k, p.pos) != want { return false }
+    p.pos = p.pos + 1
+    return true
+}
+
+fn is_name(tag: u8) -> bool {
+    return tag == t.NAME || tag == t.PACKED
+}
+
+fn name(k: &[u8], p: &mut Cursor) -> bool {
+    if !is_name(at(k, p.pos)) { return false }
+    p.pos = p.pos + 1
+    return true
+}
+
+pub fn imports(k: &[u8], p: &mut Cursor) -> bool {
+    while take(k, p, t.IMPORT) {
+        if !name(k, p) { return false }
+        while take(k, p, t.DOT) {
+            if !name(k, p) { return false }
+        }
+        if take(k, p, t.AS) && !name(k, p) { return false }
+        take(k, p, t.SEMI)
+    }
+    return true
+}
+
+fn scalar(k: &[u8], p: &mut Cursor) -> bool {
+    return take(k, p, t.INTEGER_TYPE) || take(k, p, t.BOOL_TYPE)
+}
+
+fn type_name(k: &[u8], p: &mut Cursor) -> bool {
+    let borrowed = take(k, p, t.AMP)
+    if borrowed { take(k, p, t.MUT) }
+    let array = take(k, p, t.LBRACKET)
+    if !scalar(k, p) {
+        if !name(k, p) { return false }
+        if take(k, p, t.DOT) && !name(k, p) { return false }
+    }
+    if !array { return true }
+    if borrowed && take(k, p, t.RBRACKET) { return true }
+    return take(k, p, t.SEMI) && take(k, p, t.LENGTH) && take(k, p, t.RBRACKET)
+}
+
+fn precedence(tag: u8) -> i32 {
+    if tag == t.OR { return 1 }
+    if tag == t.AND { return 2 }
+    if tag == t.EQUALITY { return 3 }
+    if tag == t.LT || tag == t.GT || tag == t.RELATION { return 4 }
+    if tag == t.PIPE { return 5 }
+    if tag == t.CARET { return 6 }
+    if tag == t.AMP { return 7 }
+    if tag == t.SHIFT { return 8 }
+    if tag == t.PLUS || tag == t.MINUS { return 9 }
+    if tag == t.STAR || tag == t.SLASH || tag == t.PERCENT { return 10 }
+    return 0
+}
+
+fn too_deep(p: &mut Cursor) -> bool {
+    p.limit = true
+    return false
+}
+
+// A call, array or struct literal has one level above its tallest child.
+fn list(k: &[u8], p: &mut Cursor, depth: i32, close: u8) -> bool {
+    var height = 1
+    var first = true
+    if close == t.RBRACKET && at(k, p.pos) == close { return false }
+    while !take(k, p, close) {
+        if close == t.RBRACE && !(name(k, p) && take(k, p, t.COLON)) { return false }
+        if !expression(k, p, depth + 1, 1) { return false }
+        height = math.max(height, p.height + 1)
+        if first && close == t.RBRACKET && take(k, p, t.SEMI) {
+            if !take(k, p, t.LENGTH) || !take(k, p, close) { return false }
+            break
+        }
+        first = false
+        if take(k, p, close) { break }
+        if !take(k, p, t.COMMA) { return false }
+    }
+    p.height = height
+    p.form = VALUE
+    if close == t.RPAREN { p.form = CALL }
+    return true
+}
+
+fn prefix(k: &[u8], p: &mut Cursor, depth: i32) -> bool {
+    let tag = at(k, p.pos)
+    if tag == t.END { return false }
+    p.pos = p.pos + 1
+    p.height = 1
+    p.form = VALUE
+    if tag == t.BOOL || tag == t.TEXT || tag == t.NUMBER || tag == t.LENGTH { return true }
+    if tag == t.LBRACKET { return list(k, p, depth, t.RBRACKET) }
+    if tag == t.LPAREN {
+        if !expression(k, p, depth + 1, 1) || !take(k, p, t.RPAREN) { return false }
+        p.height = p.height + 1
+        return true
+    }
+    if tag == t.MINUS || tag == t.BANG || tag == t.TILDE || tag == t.STAR || tag == t.AMP {
+        if tag == t.AMP { take(k, p, t.MUT) }
+        if !expression(k, p, depth + 1, 12) { return false }
+        p.height = p.height + 1
+        p.form = VALUE
+        if tag == t.STAR { p.form = PLACE }
+        return true
+    }
+    if !is_name(tag) {
+        p.pos = p.pos - 1
+        return false
+    }
+    // A qualified call or literal may start with a module alias.
+    if at(k, p.pos) == t.DOT && is_name(at(k, p.pos + 1)) {
+        let next = at(k, p.pos + 2)
+        if next == t.LPAREN || next == t.LBRACE {
+            p.pos = p.pos + 2
+        }
+    }
+    if take(k, p, t.LPAREN) { return list(k, p, depth, t.RPAREN) }
+    // A field followed by a colon distinguishes a literal from a block.
+    if at(k, p.pos) == t.LBRACE && is_name(at(k, p.pos + 1)) && at(k, p.pos + 2) == t.COLON {
+        p.pos = p.pos + 1
+        return list(k, p, depth, t.RBRACE)
+    }
+    p.form = PLACE
+    return true
+}
+
+fn subscript(k: &[u8], p: &mut Cursor, depth: i32) -> bool {
+    var height = p.height
+    var range = take(k, p, t.RANGE)
+    if !range {
+        if !expression(k, p, depth + 1, 1) { return false }
+        height = math.max(height, p.height)
+        range = take(k, p, t.RANGE)
+    }
+    if range && at(k, p.pos) != t.RBRACKET {
+        if !expression(k, p, depth + 1, 1) { return false }
+        height = math.max(height, p.height)
+    }
+    p.height = height + 1
+    p.form = PLACE
+    if range { p.form = VALUE }
+    return take(k, p, t.RBRACKET)
+}
+
+// Precedence climbing bounds both recursive descent and left-heavy chains.
+fn expression(k: &[u8], p: &mut Cursor, depth: i32, minimum: i32) -> bool {
+    if depth >= MAX_DEPTH { return too_deep(p) }
+    if !prefix(k, p, depth) { return false }
+    while true {
+        if take(k, p, t.LBRACKET) {
+            if !subscript(k, p, depth) { return false }
+        } else if take(k, p, t.DOT) {
+            if !name(k, p) { return false }
+            p.height = p.height + 1
+            p.form = PLACE
+        } else {
+            break
+        }
+        if depth + p.height > MAX_DEPTH { return too_deep(p) }
+    }
+    while minimum <= 11 && take(k, p, t.AS) {
+        if !take(k, p, t.INTEGER_TYPE) { return false }
+        p.height = p.height + 1
+        p.form = VALUE
+        if depth + p.height > MAX_DEPTH { return too_deep(p) }
+    }
+    while true {
+        let op = at(k, p.pos)
+        let rank = precedence(op)
+        if rank < minimum { break }
+        // In a semicolon-free program, "*ptr =" starts a new statement.
+        if op == t.STAR && is_name(at(k, p.pos + 1)) && at(k, p.pos + 2) == t.EQUAL { break }
+        p.pos = p.pos + 1
+        let left = p.height
+        if !expression(k, p, depth + 1, rank + 1) { return false }
+        p.height = math.max(left, p.height) + 1
+        p.form = VALUE
+        if depth + p.height > MAX_DEPTH { return too_deep(p) }
+    }
+    return true
+}
+
+fn simple(k: &[u8], p: &mut Cursor) -> bool {
+    if take(k, p, t.BIND) {
+        if !name(k, p) { return false }
+        if take(k, p, t.COLON) && !type_name(k, p) { return false }
+        return take(k, p, t.EQUAL) && expression(k, p, 0, 1)
+    }
+    if take(k, p, t.RETURN) { return expression(k, p, 0, 1) }
+    if take(k, p, t.LOOP_EXIT) { return true }
+    let deferred = take(k, p, t.DEFER)
+    let tag = at(k, p.pos)
+    if !is_name(tag) && (deferred || (tag != t.STAR && tag != t.LPAREN)) { return false }
+    if !expression(k, p, 0, 1) { return false }
+    if p.form == CALL { return true }
+    return !deferred && p.form == PLACE && take(k, p, t.EQUAL) && expression(k, p, 0, 1)
+}
+
+fn block(k: &[u8], p: &mut Cursor, depth: i32) -> bool {
+    if depth > MAX_DEPTH { return too_deep(p) }
+    if !take(k, p, t.LBRACE) { return false }
+    while !take(k, p, t.RBRACE) {
+        if take(k, p, t.IF) {
+            var level = depth + 1
+            while true {
+                if !expression(k, p, 0, 1) || !block(k, p, level) { return false }
+                if !take(k, p, t.ELSE) { break }
+                if !take(k, p, t.IF) {
+                    if !block(k, p, level) { return false }
+                    break
+                }
+                level = level + 1
+            }
+        } else if take(k, p, t.WHILE) {
+            if !expression(k, p, 0, 1) || !block(k, p, depth + 1) { return false }
+        } else if at(k, p.pos) == t.LBRACE {
+            if !block(k, p, depth + 1) { return false }
+        } else {
+            if !simple(k, p) { return false }
+            take(k, p, t.SEMI)
+        }
+    }
+    return true
+}
+
+fn function(k: &[u8], p: &mut Cursor) -> bool {
+    if !name(k, p) || !take(k, p, t.LPAREN) { return false }
+    while !take(k, p, t.RPAREN) {
+        if !name(k, p) || !take(k, p, t.COLON) || !type_name(k, p) { return false }
+        if take(k, p, t.RPAREN) { break }
+        if !take(k, p, t.COMMA) { return false }
+    }
+    return take(k, p, t.ARROW) && type_name(k, p) && block(k, p, 0)
+}
+
+fn structure(k: &[u8], p: &mut Cursor) -> bool {
+    if !name(k, p) || !take(k, p, t.LBRACE) { return false }
+    if at(k, p.pos) == t.RBRACE { return false }
+    while !take(k, p, t.RBRACE) {
+        if !name(k, p) || !take(k, p, t.COLON) || !scalar(k, p) { return false }
+        if take(k, p, t.RBRACE) { break }
+        if !take(k, p, t.COMMA) { return false }
+    }
+    return true
+}
+
+pub fn declaration(k: &[u8], p: &mut Cursor) -> bool {
+    take(k, p, t.PUB)
+    if take(k, p, t.FN) { return function(k, p) }
+    if take(k, p, t.CONST) {
+        if !name(k, p) || !take(k, p, t.COLON) || !scalar(k, p) { return false }
+        if !take(k, p, t.EQUAL) || !expression(k, p, 0, 1) { return false }
+        take(k, p, t.SEMI)
+        return true
+    }
+    take(k, p, t.PACKED)
+    return take(k, p, t.STRUCT) && structure(k, p)
+}

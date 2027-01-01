@@ -157,6 +157,13 @@ pub enum Unary {
     BitNot,
 }
 
+/// Short-circuit operators may skip the right operand entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Logical {
+    And,
+    Or,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binary {
     Add,
@@ -269,6 +276,7 @@ pub enum ExprKind {
     Call(String, Vec<Expr>),
     Unary(Unary, Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
+    Logical(Logical, Box<Expr>, Box<Expr>),
 }
 
 impl std::fmt::Display for Type {

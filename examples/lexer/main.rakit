@@ -1,25 +1,10 @@
+import input
 import scan
-import utf8
-
-// Print a nonnegative byte offset without a trailing newline.
-fn write_offset(value: i32, diagnostic: bool) -> i32 {
-    var digits: [u8; 10] = [0; 10]
-    var pos = digits.len
-    var n = value
-    while true {
-        pos = pos - 1
-        digits[pos] = (48 + n % 10) as u8
-        n = n / 10
-        if n == 0 { break }
-    }
-    if diagnostic { return io.write_err(&digits[pos..]) }
-    return io.write(&digits[pos..])
-}
 
 fn print_token(src: &[u8], token: &scan.Token) -> i32 {
-    write_offset(token.start, false)
+    input.write_offset(token.start, false)
     io.write("..")
-    write_offset(token.end, false)
+    input.write_offset(token.end, false)
     if token.kind == scan.KEYWORD { io.write(" keyword ") }
     if token.kind == scan.NAME { io.write(" name ") }
     if token.kind == scan.INTEGER { io.write(" integer ") }
@@ -31,38 +16,12 @@ fn print_token(src: &[u8], token: &scan.Token) -> i32 {
 
 fn main() -> i32 {
     var buffer: [u8; 65536] = [0; 65536]
-    var used = 0
-    while used < buffer.len {
-        let n = io.read(&mut buffer[used..])
-        if n == 0 { break }
-        used = used + n
-    }
-    if used == buffer.len {
-        var extra: [u8; 1] = [0]
-        if io.read(&mut extra[..]) != 0 {
-            io.write_err("Input exceeds 65536 bytes\n")
-            return 2
-        }
-    }
-
+    let used = input.read(&mut buffer[..])
+    if used < 0 { return -used }
     let source = &buffer[..used]
-    if !utf8.valid(source) {
-        io.write_err("Invalid UTF-8 source\n")
-        return 1
-    }
     var tokens = [scan.Token { start: 0, end: 0, kind: 0 }; 8192]
-    var error = 0
-    let count = scan.tokenize(source, &mut tokens[..], &mut error)
-    if count == scan.FULL {
-        io.write_err("Input exceeds 8192 tokens\n")
-        return 2
-    }
-    if count == scan.INVALID {
-        io.write_err("Invalid token at byte ")
-        write_offset(error, true)
-        io.write_err("\n")
-        return 1
-    }
+    let count = input.tokenize(source, &mut tokens[..])
+    if count < 0 { return -count }
 
     var i = 0
     while i < count {

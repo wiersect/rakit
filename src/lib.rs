@@ -36,6 +36,12 @@ pub fn compile_file(path: impl AsRef<std::path::Path>) -> Result<Program, String
     modules::file(path.as_ref())
 }
 
+/// List top-level declarations in source order after parsing and resolving
+/// imports. A library file can be inspected without defining a main function.
+pub fn outline_file(path: impl AsRef<std::path::Path>) -> Result<String, String> {
+    modules::outline(path.as_ref())
+}
+
 fn compile_module(syntax: &ast::Module) -> Result<Program, Diagnostic> {
     let layouts = syntax
         .structs

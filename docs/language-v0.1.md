@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.8** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.9** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -47,8 +47,8 @@ element     = scalar | qualified ;
 scalar      = integer | "bool" ;
 integer     = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" ;
 block       = "{", { statement }, "}" ;
-statement   = simple, [ ";" ] | block | "while", expression, block
-            | "if", expression, block, [ "else", block ] ;
+statement   = simple, [ ";" ] | block | "while", expression, block | conditional ;
+conditional = "if", expression, block, [ "else", ( block | conditional ) ] ;
 simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
             | target, "=", expression | [ "defer" ], invocation
             | "return", expression | "break" | "continue" ;
@@ -56,7 +56,9 @@ invocation  = call | output, ".", "println", "(", expression, ")" ;
 output      = "io" | name ;
 target      = "*", name | name, [ "[", expression, "]" ], [ ".", name ] ;
 call        = qualified, "(", [ arguments ], ")" ;
-expression  = comparison, { ( "==" | "!=" ), comparison } ;
+expression  = logical_and, { "||", logical_and } ;
+logical_and = equality, { "&&", equality } ;
+equality    = comparison, { ( "==" | "!=" ), comparison } ;
 comparison  = bit_or, { ( "<" | "<=" | ">" | ">=" ), bit_or } ;
 bit_or      = bit_xor, { "|", bit_xor } ;
 bit_xor     = bit_and, { "^", bit_and } ;
@@ -139,13 +141,18 @@ Its value can be read but has no storage to assign to or borrow.
 The compiler evaluates every constant, including unused declarations.
 An initializer can use scalar literals, other constants (including forward
 references), arithmetic, bitwise operations, comparisons, boolean
-inversion, wrapping intrinsics, layout queries and integer casts.
+operators, wrapping intrinsics, layout queries and integer casts.
 Function calls are invalid. A dependency chain may contain at most 128
 constants and cannot contain a cycle.
 
-The same numeric rules apply at compile time and runtime. In a constant
-initializer, overflow, division by zero, invalid shifts and out-of-range
-casts produce compiler diagnostics.
+The same numeric rules apply at compile time and runtime. Evaluating
+an overflowing operation, division by zero, an invalid shift or an
+out-of-range cast in a constant produces a compiler diagnostic.
+Short-circuit evaluation also applies to constants. For example,
+`const OK: bool = true || 1 / 0 == 0` evaluates to `true`. A skipped
+operand still undergoes name resolution, dependency analysis and type
+checking. Calls, cycles and literals outside their type's range remain
+invalid even in a skipped operand.
 
 ### Functions and control flow
 
@@ -163,8 +170,12 @@ two consecutive registers for its address and element count. Every other
 parameter uses one. For example, a function can take two slices and two
 integers, or three slices.
 
-An `if` or `while` condition must have type `bool`. Branches and loops
-require braces. A loop tests its condition before each iteration. Within
+An `if`, `else if` or `while` condition must have type `bool`. Branch and
+loop bodies require braces. An `if` chain tests its conditions in order,
+executes the first matching block and skips all remaining branches.
+An optional final `else` runs when every condition is false.
+
+A loop tests its condition before each iteration. Within
 the nearest enclosing loop, `break` exits and `continue` retests the
 condition. Both statements are invalid outside a loop.
 
@@ -585,10 +596,39 @@ the same type, including shift counts.
 | `\|` (OR) | Integer | Operand type |
 | `<`, `<=`, `>`, `>=` | Integer | `bool` |
 | `==`, `!=` | Scalar | `bool` |
+| `&&` (logical AND) | `bool` | `bool` |
+| `\|\|` (logical OR) | `bool` | `bool` |
 
 Prefix `&` and `&mut` borrow storage. Prefix `*` reads a scalar reference.
 Unary minus requires a signed integer, `!` inverts a boolean and `~`
 complements an integer at its declared width.
+
+Logical operators evaluate the left operand exactly once. For `a && b`,
+the right operand runs only when `a` is true. For `a || b`, it runs only
+when `a` is false. A skipped operand has no side effects and cannot trap.
+The compiler checks types, moves and borrows on both sides.
+
+```rakit
+fn classify(input: &[u8]) -> i32 {
+    if input.len == 0 || input[0] != 47 {
+        return 0
+    } else if input.len >= 2 && input[1] == 47 {
+        return 2
+    } else {
+        return 1
+    }
+}
+
+fn main() -> i32 {
+    io.println(classify(""))
+    io.println(classify("/"))
+    io.println(classify("// comment"))
+    return 0
+}
+```
+
+The example prints `0`, `1` and `2` on separate lines. The length checks
+guard both indexing operations. The decimal byte value 47 denotes `/`.
 
 Ordinary arithmetic checks overflow in every build. Signed division
 truncates toward zero. A nonzero remainder has the dividend's sign.
@@ -623,7 +663,8 @@ statuses explicitly. In a function body, expressions such as `1 / 0`,
 Import chains may contain up to 64 modules including the entry module.
 Expression nesting is limited to 64 levels, including grouped expressions,
 calls, operators and leaves. Blocks, branches and loops share a separate
-64-level limit per function. Each struct and each function's local storage
+64-level limit per function. Each `else if` counts as an `if` nested
+inside the preceding `else`. Each struct and each function's local storage
 area must fit within 1 MiB. The local limit includes temporary slots,
 padding and all fixed array storage. An array of `N` structs of type `T`
 requires `N * size_of(T)` bytes. Recursion can exhaust the process stack.
@@ -632,7 +673,7 @@ convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.8.
+**Draft only.** These features remain outside compiler 0.0.9.
 
 Dynamic allocation would require an explicit allocator, a fallible result and
 destruction rules for every path out of a scope.

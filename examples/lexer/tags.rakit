@@ -1,0 +1,104 @@
+import scan
+import std.ascii
+import std.bytes
+
+// Single-byte punctuation keeps its ASCII code. Other tags start at 128.
+// The compact tag stream lets the parser look ahead without copying text.
+pub const END: u8 = 0
+pub const BANG: u8 = 33
+pub const PERCENT: u8 = 37
+pub const AMP: u8 = 38
+pub const LPAREN: u8 = 40
+pub const RPAREN: u8 = 41
+pub const STAR: u8 = 42
+pub const PLUS: u8 = 43
+pub const COMMA: u8 = 44
+pub const MINUS: u8 = 45
+pub const DOT: u8 = 46
+pub const SLASH: u8 = 47
+pub const COLON: u8 = 58
+pub const SEMI: u8 = 59
+pub const LT: u8 = 60
+pub const EQUAL: u8 = 61
+pub const GT: u8 = 62
+pub const LBRACKET: u8 = 91
+pub const RBRACKET: u8 = 93
+pub const CARET: u8 = 94
+pub const LBRACE: u8 = 123
+pub const PIPE: u8 = 124
+pub const RBRACE: u8 = 125
+pub const TILDE: u8 = 126
+
+pub const NAME: u8 = 128
+pub const PACKED: u8 = 129
+pub const TEXT: u8 = 130
+pub const NUMBER: u8 = 131
+pub const LENGTH: u8 = 132
+pub const IMPORT: u8 = 133
+pub const AS: u8 = 134
+pub const PUB: u8 = 135
+pub const STRUCT: u8 = 136
+pub const FN: u8 = 137
+pub const CONST: u8 = 138
+pub const INTEGER_TYPE: u8 = 139
+pub const BOOL_TYPE: u8 = 140
+pub const BOOL: u8 = 141
+pub const BIND: u8 = 142
+pub const MUT: u8 = 143
+pub const DEFER: u8 = 144
+pub const IF: u8 = 145
+pub const ELSE: u8 = 146
+pub const WHILE: u8 = 147
+pub const LOOP_EXIT: u8 = 148
+pub const RETURN: u8 = 149
+pub const ARROW: u8 = 150
+pub const RANGE: u8 = 151
+pub const AND: u8 = 152
+pub const OR: u8 = 153
+pub const EQUALITY: u8 = 154
+pub const RELATION: u8 = 155
+pub const SHIFT: u8 = 156
+
+fn keyword(word: &[u8]) -> u8 {
+    if bytes.equal(word, "import") { return IMPORT }
+    if bytes.equal(word, "as") { return AS }
+    if bytes.equal(word, "pub") { return PUB }
+    if bytes.equal(word, "struct") { return STRUCT }
+    if bytes.equal(word, "fn") { return FN }
+    if bytes.equal(word, "const") { return CONST }
+    if bytes.equal(word, "bool") { return BOOL_TYPE }
+    if bytes.equal(word, "true") || bytes.equal(word, "false") { return BOOL }
+    if bytes.equal(word, "let") || bytes.equal(word, "var") { return BIND }
+    if bytes.equal(word, "mut") { return MUT }
+    if bytes.equal(word, "defer") { return DEFER }
+    if bytes.equal(word, "if") { return IF }
+    if bytes.equal(word, "else") { return ELSE }
+    if bytes.equal(word, "while") { return WHILE }
+    if bytes.equal(word, "break") || bytes.equal(word, "continue") { return LOOP_EXIT }
+    if bytes.equal(word, "return") { return RETURN }
+    return INTEGER_TYPE
+}
+
+pub fn classify(source: &[u8], token: &scan.Token) -> u8 {
+    let word = &source[token.start..token.end]
+    if token.kind == scan.NAME {
+        if bytes.equal(word, "packed") { return PACKED }
+        return NAME
+    }
+    if token.kind == scan.TEXT { return TEXT }
+    if token.kind == scan.INTEGER {
+        // Array lengths must be decimal and in the range 1 through 65536.
+        var n: u32 = 0
+        if ascii.parse_u32(word, &mut n) && n > 0 && n <= 65536 { return LENGTH }
+        return NUMBER
+    }
+    if token.kind == scan.KEYWORD { return keyword(word) }
+    if word.len == 1 { return word[0] }
+    if bytes.equal(word, "->") { return ARROW }
+    if bytes.equal(word, "..") { return RANGE }
+    if bytes.equal(word, "&&") { return AND }
+    if bytes.equal(word, "||") { return OR }
+    if bytes.equal(word, "==") || bytes.equal(word, "!=") { return EQUALITY }
+    if bytes.equal(word, "<=") || bytes.equal(word, ">=") { return RELATION }
+    return SHIFT
+}

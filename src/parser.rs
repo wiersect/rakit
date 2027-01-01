@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    Binary, Constant, Element, Expr, ExprKind, Function, Module, Name, Scalar, Stmt, StmtKind,
-    StructDef, Type, Unary,
+    Binary, Constant, Element, Expr, ExprKind, Function, Logical, Module, Name, Scalar, Stmt,
+    StmtKind, StructDef, Type, Unary,
 };
 use crate::diagnostic::{Diagnostic, Span};
 use crate::lexer::{Kind, Token};
@@ -10,7 +10,7 @@ use crate::lexer::{Kind, Token};
 type Result<T> = std::result::Result<T, Diagnostic>;
 const MAX_DEPTH: usize = 64;
 const MAX_ARRAY_LENGTH: usize = 65_536;
-const CAST_PRECEDENCE: u8 = 9;
+const CAST_PRECEDENCE: u8 = 11;
 
 #[cfg(test)]
 pub fn parse(source: &str) -> Result<Module> {
@@ -354,16 +354,11 @@ impl<'s> Parser<'s, '_> {
         let mut body = Vec::new();
         while !self.take("}") {
             let start = self.current().span.start;
-            let kind = if self.take("if") {
-                let condition = self.expression()?;
-                let yes = self.block(depth + 1)?;
-                let no = if self.take("else") {
-                    self.block(depth + 1)?
-                } else {
-                    Vec::new()
-                };
-                StmtKind::If(condition, yes, no)
-            } else if self.take("while") {
+            if self.current().text == "if" {
+                body.push(self.conditional(depth)?);
+                continue;
+            }
+            let kind = if self.take("while") {
                 let condition = self.expression()?;
                 StmtKind::While(condition, self.block(depth + 1)?)
             } else if self.current().text == "{" {
@@ -381,6 +376,26 @@ impl<'s> Parser<'s, '_> {
             });
         }
         Ok(body)
+    }
+
+    // An else-if branch is a single nested statement in the else block.
+    // Each recursive step parses a block first, enforcing the depth limit.
+    fn conditional(&mut self, depth: usize) -> Result<Stmt> {
+        let start = self.current().span.start;
+        self.expect("if")?;
+        let condition = self.expression()?;
+        let yes = self.block(depth + 1)?;
+        let no = if !self.take("else") {
+            Vec::new()
+        } else if self.current().text == "if" {
+            vec![self.conditional(depth + 1)?]
+        } else {
+            self.block(depth + 1)?
+        };
+        Ok(Stmt {
+            kind: StmtKind::If(condition, yes, no),
+            span: self.span_from(start),
+        })
     }
 
     fn is_io(&self, name: &str) -> bool {
@@ -530,7 +545,7 @@ impl<'s> Parser<'s, '_> {
         while let Some((op, prec)) = infix(self.current().text) {
             // A semicolon-free binding may be followed by `*p = value`.
             // A lone `*` or `* p ==` still belongs to this expression.
-            let next_assignment = op == Binary::Mul
+            let next_assignment = matches!(op, Infix::Eager(Binary::Mul))
                 && self.tokens[self.pos + 1].kind == Kind::Name
                 && self.tokens[self.pos + 2].text == "=";
             if prec < min_prec || next_assignment {
@@ -543,8 +558,12 @@ impl<'s> Parser<'s, '_> {
             if depth + height > MAX_DEPTH {
                 return Err(expression_limit(span));
             }
-            let left = Expr { kind, span };
-            kind = ExprKind::Binary(op, Box::new(left), Box::new(right));
+            let left = Box::new(Expr { kind, span });
+            let right = Box::new(right);
+            kind = match op {
+                Infix::Eager(op) => ExprKind::Binary(op, left, right),
+                Infix::ShortCircuit(op) => ExprKind::Logical(op, left, right),
+            };
         }
         Ok((
             Expr {
@@ -830,25 +849,33 @@ fn expression_limit(span: Span) -> Diagnostic {
     )
 }
 
-fn infix(text: &str) -> Option<(Binary, u8)> {
+enum Infix {
+    Eager(Binary),
+    ShortCircuit(Logical),
+}
+
+fn infix(text: &str) -> Option<(Infix, u8)> {
     use Binary::*;
+    use Infix::*;
     Some(match text {
-        "==" => (Eq, 1),
-        "!=" => (Ne, 1),
-        "<" => (Lt, 2),
-        "<=" => (Le, 2),
-        ">" => (Gt, 2),
-        ">=" => (Ge, 2),
-        "|" => (BitOr, 3),
-        "^" => (BitXor, 4),
-        "&" => (BitAnd, 5),
-        "<<" => (Shl, 6),
-        ">>" => (Shr, 6),
-        "+" => (Add, 7),
-        "-" => (Sub, 7),
-        "*" => (Mul, 8),
-        "/" => (Div, 8),
-        "%" => (Rem, 8),
+        "||" => (ShortCircuit(Logical::Or), 1),
+        "&&" => (ShortCircuit(Logical::And), 2),
+        "==" => (Eager(Eq), 3),
+        "!=" => (Eager(Ne), 3),
+        "<" => (Eager(Lt), 4),
+        "<=" => (Eager(Le), 4),
+        ">" => (Eager(Gt), 4),
+        ">=" => (Eager(Ge), 4),
+        "|" => (Eager(BitOr), 5),
+        "^" => (Eager(BitXor), 6),
+        "&" => (Eager(BitAnd), 7),
+        "<<" => (Eager(Shl), 8),
+        ">>" => (Eager(Shr), 8),
+        "+" => (Eager(Add), 9),
+        "-" => (Eager(Sub), 9),
+        "*" => (Eager(Mul), 10),
+        "/" => (Eager(Div), 10),
+        "%" => (Eager(Rem), 10),
         _ => return None,
     })
 }
@@ -873,6 +900,29 @@ mod tests {
         };
         assert_eq!(op, expected);
         (*left, *right)
+    }
+
+    fn logical(expr: Expr, expected: Logical) -> (Expr, Expr) {
+        let ExprKind::Logical(op, left, right) = expr.kind else {
+            panic!("expected a logical expression")
+        };
+        assert_eq!(op, expected);
+        (*left, *right)
+    }
+
+    #[test]
+    fn logical_operators_bind_after_equality_and_group_left_to_right() {
+        let tree = returned("a||b||x & mask != 0 && !y && z == flag");
+        let (left, right) = logical(tree, Logical::Or);
+        logical(left, Logical::Or);
+        let (left, right) = logical(right, Logical::And);
+        binary(right, Binary::Eq);
+        let (left, right) = logical(left, Logical::And);
+        assert!(matches!(right.kind, ExprKind::Unary(Unary::Not, _)));
+        let (masked, _) = binary(left, Binary::Ne);
+        binary(masked, Binary::BitAnd);
+        let (group, _) = logical(returned("(ok || done) && ready"), Logical::And);
+        logical(group, Logical::Or);
     }
 
     #[test]
@@ -1253,6 +1303,53 @@ mod tests {
         };
         assert!(matches!(&expr.kind, ExprKind::Call(name, args)
             if name == "clamp" && args.len() == 2));
+    }
+
+    #[test]
+    fn each_else_if_is_a_nested_if_with_its_own_source_span() {
+        let source = "fn f() -> i32 {
+            if a {} else if b { return 2 } else if c {} else { return 4 }
+            if d {} else if e {}
+        }";
+        let module = parse(source).unwrap();
+        let body = &module.functions[0].body;
+        assert_eq!(body.len(), 2);
+        fn otherwise(stmt: &Stmt) -> &[Stmt] {
+            let StmtKind::If(_, _, no) = &stmt.kind else {
+                panic!("expected an if statement")
+            };
+            no
+        }
+        let second = &otherwise(&body[0])[0];
+        assert_eq!(
+            &source[second.span.start..second.span.end],
+            "if b { return 2 } else if c {} else { return 4 }"
+        );
+        let third = &otherwise(second)[0];
+        assert!(matches!(otherwise(third)[0].kind, StmtKind::Return(_)));
+        assert!(otherwise(&otherwise(&body[1])[0]).is_empty());
+    }
+
+    #[test]
+    fn else_if_chains_count_toward_the_block_depth_limit() {
+        let chain = |n| {
+            format!(
+                "fn f() -> i32 {{ if true {{}} {} }}",
+                "else if true {} ".repeat(n)
+            )
+        };
+        parse(&chain(MAX_DEPTH - 1)).unwrap();
+        for n in [MAX_DEPTH, 10_000] {
+            let error = parse(&chain(n)).unwrap_err();
+            assert!(error.message.contains("block nesting"));
+        }
+        for stmt in [
+            "if x {} else if {}",
+            "if x {} else if y",
+            "if x {} else y {}",
+        ] {
+            assert!(parse(&format!("fn f() -> i32 {{ {stmt} }}")).is_err());
+        }
     }
 
     #[test]
@@ -1724,6 +1821,9 @@ mod tests {
             ("fn let() -> i32 {}", "let"),
             ("fn f() -> byte {}", "byte"),
             ("fn f() -> i32 { return (1 + ) }", ")"),
+            ("fn f() -> i32 { return a && || b }", "||"),
+            ("fn f() -> i32 { return &&a }", "&&"),
+            ("fn f() -> i32 { return x || }", "}"),
             ("fn f() -> i32 { return foo(1 2) }", "2"),
             ("fn f() -> i32 { return", ""),
             ("fn f() -> i32 { return 0", ""),
@@ -1742,7 +1842,9 @@ mod tests {
             format!("{}0", "-".repeat(10_000)),
             format!("{}0", "f(".repeat(10_000)),
             format!("{}0", "1+".repeat(10_000)),
-            format!("{}0", "&".repeat(10_000)),
+            format!("{}0", "& ".repeat(10_000)),
+            format!("{}false", "true&&".repeat(10_000)),
+            format!("{}false", "true||".repeat(10_000)),
             format!("{}0", "[".repeat(10_000)),
             format!("a{}", "[0]".repeat(10_000)),
             format!("a{}", "[..]".repeat(10_000)),

@@ -191,7 +191,7 @@ impl Scope<'_> {
                     self.expression(bound)?;
                 }
             }
-            Index(left, right) | Binary(_, left, right) => {
+            Index(left, right) | Binary(_, left, right) | Logical(_, left, right) => {
                 self.expression(left)?;
                 self.expression(right)?;
             }

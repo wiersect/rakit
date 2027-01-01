@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.8** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.9** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,7 +46,85 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.8
+## What's new in 0.0.9
+
+Rakit now supports short-circuit `&&` and `||`, along with `else if`.
+The [parser written in Rakit](examples/lexer/syntax.rakit) uses these
+operators to read declarations, statements and expressions. You can run
+it on its own source and compare its output with the Rust compiler.
+
+### Inspect a module
+
+Use `--emit outline` to find the constants, structs and functions in a
+file, even if it has no `main`. Try the [sensor module](examples/telemetry/sensors/scale.rakit).
+
+```sh
+./bin/rakitc --emit outline examples/telemetry/sensors/scale.rakit
+```
+
+```text
+27..35 pub const MAX_CODE
+67..79 pub const REFERENCE_MV
+104..111 pub struct Reading
+235..245 pub fn millivolts
+```
+
+Each range covers the declaration's name in UTF-8 bytes. The first byte
+is zero and the end is exclusive. The compiler resolves imports and parses
+function bodies. Use `--check` on the entry program for type and borrow checks.
+
+The [standalone outline tool](examples/lexer/outline.rakit) uses the Rakit
+lexer and parser. It reads a single file from standard input and can
+inspect a module without its dependencies. Compare the two listings.
+
+```sh
+./bin/rakitc examples/lexer/outline.rakit -o outline
+demo=$(mktemp -d)
+./bin/rakitc --emit outline examples/lexer/syntax.rakit -o "$demo/rust.txt"
+./outline < examples/lexer/syntax.rakit > "$demo/rakit.txt"
+diff -u "$demo/rust.txt" "$demo/rakit.txt"
+```
+
+An empty diff means the declarations match. The standalone tool accepts
+up to 65,536 bytes and 8,192 tokens. It reports syntax errors by byte
+offset and waits until the entire file parses before printing. It skips
+name resolution and type checking. The [bootstrap compiler](docs/compiler.md#self-hosting-plan)
+still uses its Rust parser.
+
+### Guard an indexed read
+
+This program prints `missing`, `CRLF` and `CR` on separate lines.
+When an index is negative, `||` skips the second comparison. When the
+index points to the final byte, `&&` skips the read of the next byte.
+
+```rakit
+fn inspect(data: &[u8], i: i32) -> i32 {
+    if i < 0 || i >= data.len {
+        io.println("missing")
+    } else if data[i] == 13 && i + 1 < data.len && data[i + 1] == 10 {
+        io.println("CRLF")
+    } else if data[i] == 13 {
+        io.println("CR")
+    } else {
+        io.println("other")
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let data = "\r\n\r"
+    inspect(data, -1)
+    inspect(data, 0)
+    inspect(data, 2)
+    return 0
+}
+```
+
+Both operands must have type `bool`. Comparisons bind more tightly than
+`&&`, which binds more tightly than `||`. The same short-circuit rules
+apply to [constant expressions](docs/language-v0.1.md#constants).
+
+## Inspect individual tokens
 
 Rakit can store structs in fixed arrays and lend a range of them to a
 function. The [lexer written in Rakit](examples/lexer/main.rakit) uses
@@ -508,6 +586,7 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [lexer/outline.rakit](examples/lexer/outline.rakit) | Parse a single file and list declarations in source order | 0 on success, 1 for invalid syntax or input, 2 for capacity limits |
 | [lexer/main.rakit](examples/lexer/main.rakit) | Scan UTF-8 input and list tokens with byte ranges | 0 on success, 1 for invalid source, 2 for capacity limits |
 | [copy.rakit](examples/copy.rakit) | Copy a file into a new destination with a 16 KiB buffer | 0 on success, 1 on I/O failure, 2 for invalid arguments |
 | [append.rakit](examples/append.rakit) | Append a line to a log file | 0 on success, 1 on I/O failure, 2 for invalid arguments |
@@ -536,6 +615,7 @@ rakitc [OPTIONS] <FILE.rakit>
 | --- | --- |
 | `--check` | Validate types, control flow, moves and borrows without writing a file |
 | `--emit tokens` | List byte ranges, kinds and spelling for the entry file without parsing or loading imports |
+| `--emit outline` | Parse the file and its imports, then list declarations from the entry file in source order |
 | `--emit layout` | Print struct sizes, alignment and byte offsets in declaration order |
 | `--emit ir` | Print the typed intermediate representation |
 | `--emit asm` | Print NASM assembly |
@@ -577,7 +657,7 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.8 supports multi-file programs with integer and boolean values,
+Version 0.0.9 supports multi-file programs with integer and boolean values,
 compile-time constants, mutable locals, fixed arrays of scalars or structs, scoped
 references, borrowed slices, functions, recursion, branches, loops,
 deferred calls, command-line arguments, standard streams and file I/O.

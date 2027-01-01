@@ -1,5 +1,5 @@
 //! Evaluate every scalar constant before lowering function bodies.
-use crate::ast::{Binary, Constant, Expr, ExprKind, Type, Unary};
+use crate::ast::{Binary, Constant, Expr, ExprKind, Logical, Type, Unary};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::layout::Layout;
 use std::collections::HashMap;
@@ -54,6 +54,23 @@ impl Value {
 enum State {
     Visiting,
     Done(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Evaluate,
+    CheckOnly,
+}
+
+impl Mode {
+    // A skipped operand must still be a well-typed constant expression.
+    // Only its type is used, so arithmetic and checked casts can be skipped.
+    fn fold(self, ty: Type, compute: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        match self {
+            Self::Evaluate => compute(),
+            Self::CheckOnly => Ok(Value::new(ty, 0)),
+        }
+    }
 }
 
 struct Evaluator<'a> {
@@ -127,14 +144,14 @@ impl<'a> Evaluator<'a> {
                     depth = depth.max(1 + self.resolve(other, expr.span, ancestors + 1)?);
                 }
                 ExprKind::Unary(_, arg) | ExprKind::Cast(arg, _) => pending.push(arg),
-                ExprKind::Binary(_, left, right) => {
+                ExprKind::Binary(_, left, right) | ExprKind::Logical(_, left, right) => {
                     pending.push(right);
                     pending.push(left);
                 }
                 _ => {}
             }
         }
-        let value = self.expr(&def.value, Some(def.ty))?;
+        let value = self.expr(&def.value, Some(def.ty), Mode::Evaluate)?;
         self.values.insert(name.to_owned(), value);
         self.states.insert(name, State::Done(depth));
         Ok(depth)
@@ -145,7 +162,9 @@ impl<'a> Evaluator<'a> {
             ExprKind::Var(name) => Some(self.values[name].ty),
             ExprKind::Cast(_, ty) => Some(*ty),
             ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf(..) => Some(Type::I32),
-            ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) => Some(Type::Bool),
+            ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) | ExprKind::Logical(..) => {
+                Some(Type::Bool)
+            }
             ExprKind::Unary(_, arg) => self.hint(arg),
             ExprKind::Binary(op, _, _) if op.is_comparison() => Some(Type::Bool),
             ExprKind::Binary(_, left, right) => self.hint(left).or_else(|| self.hint(right)),
@@ -153,7 +172,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn expr(&self, expr: &Expr, expected: Option<Type>) -> Result<Value> {
+    fn expr(&self, expr: &Expr, expected: Option<Type>, mode: Mode) -> Result<Value> {
         let span = expr.span;
         let integer = expected.filter(|ty| ty.integer());
         let value = match &expr.kind {
@@ -166,16 +185,18 @@ impl<'a> Evaluator<'a> {
                 Value::new(Type::I32, self.layouts[*id].field(field)?.offset as u64)
             }
             ExprKind::Cast(arg, ty) => {
-                let src = self.expr(arg, None)?;
+                let src = self.expr(arg, None, mode)?;
                 if !src.ty.integer() || !ty.integer() {
                     return Err(Diagnostic::new(span, "casts require integer types"));
                 }
-                let number = src.number();
-                Value::checked(*ty, number).ok_or_else(|| {
-                    Diagnostic::new(
-                        span,
-                        format!("constant cast of {number} does not fit in {ty}"),
-                    )
+                mode.fold(*ty, || {
+                    let number = src.number();
+                    Value::checked(*ty, number).ok_or_else(|| {
+                        Diagnostic::new(
+                            span,
+                            format!("constant cast of {number} does not fit in {ty}"),
+                        )
+                    })
                 })?
             }
             ExprKind::Unary(Unary::Neg, arg) => {
@@ -187,19 +208,38 @@ impl<'a> Evaluator<'a> {
                     // A signed minimum fits even though its magnitude alone does not.
                     Value::literal(ty, -i128::from(n), span)?
                 } else {
-                    let number = self.expr(arg, Some(ty))?.number();
-                    Value::checked(ty, -number).ok_or_else(|| overflow(span, ty))?
+                    let src = self.expr(arg, Some(ty), mode)?;
+                    mode.fold(ty, || {
+                        Value::checked(ty, -src.number()).ok_or_else(|| overflow(span, ty))
+                    })?
                 }
             }
             ExprKind::Unary(Unary::Not, arg) => {
-                Value::boolean(self.expr(arg, Some(Type::Bool))?.bits == 0)
+                let src = self.expr(arg, Some(Type::Bool), mode)?;
+                mode.fold(Type::Bool, || Ok(Value::boolean(src.bits == 0)))?
             }
             ExprKind::Unary(Unary::BitNot, arg) => {
                 let ty = integer
                     .or_else(|| self.hint(arg))
                     .filter(|t| t.integer())
                     .unwrap_or(Type::I32);
-                Value::new(ty, !self.expr(arg, Some(ty))?.bits)
+                let src = self.expr(arg, Some(ty), mode)?;
+                mode.fold(ty, || Ok(Value::new(ty, !src.bits)))?
+            }
+            ExprKind::Logical(op, left, right) => {
+                let a = self.expr(left, Some(Type::Bool), mode)?;
+                let skip = match op {
+                    Logical::And => a.bits == 0,
+                    Logical::Or => a.bits != 0,
+                };
+                // Propagate CheckOnly through every nested logical operator.
+                let rhs_mode = if skip { Mode::CheckOnly } else { mode };
+                let b = self.expr(right, Some(Type::Bool), rhs_mode)?;
+                if skip {
+                    a
+                } else {
+                    b
+                }
             }
             ExprKind::Binary(op, left, right) => {
                 let ty = integer
@@ -213,9 +253,10 @@ impl<'a> Evaluator<'a> {
                         "this operator requires integer operands",
                     ));
                 }
-                let a = self.expr(left, Some(ty))?;
-                let b = self.expr(right, Some(ty))?;
-                binary(*op, a, b, span)?
+                let a = self.expr(left, Some(ty), mode)?;
+                let b = self.expr(right, Some(ty), mode)?;
+                let result = if op.is_comparison() { Type::Bool } else { ty };
+                mode.fold(result, || binary(*op, a, b, span))?
             }
             ExprKind::Call(..) => {
                 return Err(Diagnostic::new(

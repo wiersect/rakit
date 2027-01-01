@@ -70,10 +70,17 @@ struct Loader {
 }
 
 pub fn memory(source: &str) -> Result<Program> {
-    Loader::default().build("<input>".into(), Rc::from(source))
+    let mut loader = Loader::default();
+    loader.visit("", "<input>".into(), Rc::from(source))?;
+    crate::compile_module(&loader.program)
 }
 
 pub fn file(path: &Path) -> std::result::Result<Program, String> {
+    let loader = load_file(path)?;
+    crate::compile_module(&loader.program).map_err(|error| loader.sources.render(error))
+}
+
+fn load_file(path: &Path) -> std::result::Result<Loader, String> {
     let read_error = |e| format!("error: cannot read '{}': {e}", path.display());
     let source = std::fs::read_to_string(path).map_err(read_error)?;
     let entry = path.canonicalize().map_err(read_error)?;
@@ -83,16 +90,49 @@ pub fn file(path: &Path) -> std::result::Result<Program, String> {
         ..Loader::default()
     };
     loader
-        .build(path.display().to_string(), Rc::from(source))
-        .map_err(|error| loader.sources.render(error))
+        .visit("", path.display().to_string(), Rc::from(source))
+        .map_err(|error| loader.sources.render(error))?;
+    Ok(loader)
+}
+
+pub fn outline(path: &Path) -> std::result::Result<String, String> {
+    use std::fmt::Write;
+    let loader = load_file(path)?;
+    // The entry file always starts at byte zero. Imported declarations have
+    // larger offsets even when their modules were parsed before the entry.
+    let end = loader.sources.0[0].text.len();
+    let mut entries = Vec::new();
+    let module = &loader.program;
+    for item in &module.constants {
+        entries.push((&item.name, item.public, "const"));
+    }
+    for item in &module.structs {
+        let kind = if item.packed {
+            "packed struct"
+        } else {
+            "struct"
+        };
+        entries.push((&item.name, item.public, kind));
+    }
+    for item in &module.functions {
+        entries.push((&item.name, item.public, "fn"));
+    }
+    entries.retain(|(name, _, _)| name.span.start < end);
+    entries.sort_unstable_by_key(|(name, _, _)| name.span.start);
+    let mut output = String::new();
+    for (name, public, kind) in entries {
+        let visibility = if public { "pub " } else { "" };
+        writeln!(
+            output,
+            "{}..{} {visibility}{kind} {}",
+            name.span.start, name.span.end, name.text
+        )
+        .expect("writing to a string cannot fail");
+    }
+    Ok(output)
 }
 
 impl Loader {
-    fn build(&mut self, path: String, text: Rc<str>) -> Result<Program> {
-        self.visit("", path, text)?;
-        crate::compile_module(&self.program)
-    }
-
     fn load(&mut self, import: &Import) -> Result<()> {
         let name = &import.path;
         // A cached subtree must obey the same limit as a newly loaded one.

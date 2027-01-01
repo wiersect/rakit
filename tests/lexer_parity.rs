@@ -1,24 +1,25 @@
-// Compare the native Rakit scanner to the same Rust lexer that feeds the parser.
+// Compare the native Rakit tools to the Rust lexer and parser.
 mod common;
 #[path = "common/native.rs"]
 pub mod native;
 
 use common::TempDir;
-use rakitc::token_listing;
+use rakitc::{outline_file, token_listing};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-struct Scanner {
+struct Example {
     dir: TempDir,
 }
 
-impl Scanner {
-    fn build() -> Self {
+impl Example {
+    fn build(entry: &str) -> Self {
         let dir = TempDir::new();
         let result = Command::new(env!("CARGO_BIN_EXE_rakitc"))
-            .args(["examples/lexer/main.rakit", "-o"])
-            .arg(dir.0.join("tokens"))
+            .arg(entry)
+            .arg("-o")
+            .arg(dir.0.join("program"))
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
@@ -29,7 +30,7 @@ impl Scanner {
         let dir = &self.dir.0;
         let path = dir.join("input");
         fs::write(&path, input).unwrap();
-        Command::new(dir.join("tokens"))
+        Command::new(dir.join("program"))
             .stdin(fs::File::open(path).unwrap())
             .output()
             .unwrap()
@@ -37,6 +38,10 @@ impl Scanner {
 
     fn compare(&self, name: &str, source: &str) {
         let expected = token_listing(source).unwrap_or_else(|error| panic!("{name}: {error}"));
+        self.expect(name, source, &expected);
+    }
+
+    fn expect(&self, name: &str, source: &str, expected: &str) {
         let result = self.run(source.as_bytes());
         assert!(result.status.success(), "{name}: {result:?}");
         assert!(result.stderr.is_empty(), "{name}: {:?}", result.stderr);
@@ -55,27 +60,31 @@ impl Scanner {
     }
 }
 
-fn compare_tree(scanner: &Scanner, root: &Path) {
+fn compare_tree(scanner: &Example, parser: &Example, root: &Path) {
     for entry in fs::read_dir(root).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            compare_tree(scanner, &path);
+            compare_tree(scanner, parser, &path);
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rakit") {
-            scanner.compare(&path.to_string_lossy(), &fs::read_to_string(&path).unwrap());
+            let source = fs::read_to_string(&path).unwrap();
+            let name = path.to_string_lossy();
+            scanner.compare(&name, &source);
+            parser.expect(&name, &source, &outline_file(&path).unwrap());
         }
     }
 }
 
 #[test]
-fn scan_all_examples_including_the_scanner_and_standard_modules() {
+fn scan_and_parse_all_examples_including_both_tools_and_standard_modules() {
     if !native::can_run_native() {
         return;
     }
-    let scanner = Scanner::build();
-    compare_tree(&scanner, Path::new("examples"));
-    compare_tree(&scanner, Path::new("std"));
+    let scanner = Example::build("examples/lexer/main.rakit");
+    let parser = Example::build("examples/lexer/outline.rakit");
+    compare_tree(&scanner, &parser, Path::new("examples"));
+    compare_tree(&scanner, &parser, Path::new("std"));
 }
 
 #[test]
@@ -83,13 +92,13 @@ fn match_each_token_kind_and_lexical_error_offset() {
     if !native::can_run_native() {
         return;
     }
-    let scanner = Scanner::build();
+    let scanner = Example::build("examples/lexer/main.rakit");
     for src in [
         "",
         "import pub const as fn struct let var mut defer return if else while break continue",
         "true false bool i8 u8 i16 u16 i32 u32 i64 u64 defer2 packed _i8 IF _ a_42",
         "0X09abcDEF 0x1..0X02 -42 00 18446744073709551616000000",
-        "< > = ! + - * / % ( ) { } : , . ; [ ] & | ^ ~ << >> .. -> != == <= >=",
+        "< > = ! + - * / % ( ) { } : , . ; [ ] & | ^ ~ << >> .. -> != == <= >= && || &&& |||",
         ". ... ->> =!= <<== ...== // comment\r\n \x0c\t/ // no final newline",
         r#""" "a//b" "escaped \" \\ \n \t \r \0" "水🌊" true"#,
         "\"\0\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{10000}\u{10ffff}\" + x",
@@ -128,7 +137,7 @@ fn bound_the_token_table_and_validate_utf8_before_printing() {
     if !native::can_run_native() {
         return;
     }
-    let scanner = Scanner::build();
+    let scanner = Example::build("examples/lexer/main.rakit");
     scanner.compare("full input", &"a".repeat(65536));
     scanner.compare(
         "full table with a trailing comment",
@@ -150,5 +159,95 @@ fn bound_the_token_table_and_validate_utf8_before_printing() {
         b"//\xe2\x82x",
     ] {
         scanner.reject(bad, 1, "Invalid UTF-8 source\n");
+    }
+}
+
+#[test]
+fn parse_standalone_modules_and_reject_malformed_bodies_before_printing() {
+    if !native::can_run_native() {
+        return;
+    }
+    let parser = Example::build("examples/lexer/outline.rakit");
+    parser.expect("empty", "", "");
+    parser.expect(
+        "unresolved import",
+        "import missing as m\nfn f(x: &m.T) -> i32 { return x.n }",
+        "23..24 fn f\n",
+    );
+    let path = parser.dir.0.join("module.rakit");
+    let source = r#"
+        // λ fn hidden
+        pub packed struct Item { n: u8, }
+        const N: i32 = 1 + 2 * 3
+        pub fn packed(input: &mut [Item], p: &mut i32,) -> i32 {
+            let xs = [Item { n: 3, }; 2]
+            let y = &xs[..]
+            *p = -4
+            if input.len > 0 && (y[0].n as i32 & 1 == N || *p < 0) {
+                input[0].n = y[0].n
+            } else if !true {
+                defer io.println("struct Ghost { }")
+            } else { return 0 }
+            return N
+        }
+    "#;
+    fs::write(&path, source).unwrap();
+    parser.expect("mixed declarations", source, &outline_file(&path).unwrap());
+
+    for (src, offset) in [
+        ("pub const A: bool = true\nfn f() -> i32 { let x = }", 49),
+        ("fn f() -> i32 { return 0", 24),
+        ("fn f() -> i32 { if x && {} }", 24),
+        ("fn f(a: &[u8; 65537]) -> i32 {}", 14),
+        ("fn f() -> i32 { defer x = 1 }", 24),
+        ("fn f() -> i32 { let a = [1; 0] }", 28),
+        ("// λ\nfn f() -> i32 { return ) }", 29),
+        ("import foo as\n", 14),
+        ("pub packed struct A {}", 21),
+        ("fn f() -> i32 { let p = [0,1,] return p[0..3..2] }", 44),
+        ("const A: i32 = 0 import foo", 17),
+        ("fn f() -> i32 { var x = 0 if false {} else if {} }", 46),
+    ] {
+        fs::write(&path, src).unwrap();
+        assert!(outline_file(&path).is_err(), "{src}");
+        parser.reject(
+            src.as_bytes(),
+            1,
+            &format!("Syntax error at byte {offset}\n"),
+        );
+    }
+    parser.reject(b"const A: i32 = 0x", 1, "Invalid token at byte 15\n");
+    parser.reject(b"//\xff", 1, "Invalid UTF-8 source\n");
+    parser.reject(&[b'+'; 8193], 2, "Input exceeds 8192 tokens\n");
+}
+
+#[test]
+fn enforce_both_expression_and_control_flow_depth_limits() {
+    if !native::can_run_native() {
+        return;
+    }
+    let parser = Example::build("examples/lexer/outline.rakit");
+    let path = parser.dir.0.join("deep.rakit");
+    for n in [64, 65] {
+        for body in [
+            format!("return {}true", "!".repeat(n - 1)),
+            format!("return {}true", "true && ".repeat(n - 1)),
+            format!("{}{{ return true }}", "if false {} else ".repeat(n)),
+            format!("{}return true{}", "{".repeat(n), "}".repeat(n)),
+        ] {
+            let src = format!("fn f() -> bool {{ {body} }}");
+            fs::write(&path, &src).unwrap();
+            if n == 64 {
+                parser.expect("at limit", &src, &outline_file(&path).unwrap());
+            } else {
+                assert!(outline_file(&path).is_err());
+                let output = parser.run(src.as_bytes());
+                assert_eq!(output.status.code(), Some(1), "{body}");
+                assert!(output.stdout.is_empty());
+                assert!(output
+                    .stderr
+                    .starts_with(b"Nesting limit exceeded at byte "));
+            }
+        }
     }
 }

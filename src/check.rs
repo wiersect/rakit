@@ -1,5 +1,7 @@
 //! Resolve names, check types and control flow, and lower into typed slots.
-use crate::ast::{self, Binary, Element, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
+use crate::ast::{
+    self, Binary, Element, Expr, ExprKind, Logical, Name, Stmt, StmtKind, Type, Unary,
+};
 use crate::builtins::{self, BYTES};
 use crate::constants::Value;
 use crate::diagnostic::{Diagnostic, Span};
@@ -315,7 +317,9 @@ impl<'a> Checker<'a> {
     fn hint(&self, expr: &Expr) -> Option<Type> {
         match &expr.kind {
             ExprKind::Int(_) => None,
-            ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) => Some(Type::Bool),
+            ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) | ExprKind::Logical(..) => {
+                Some(Type::Bool)
+            }
             ExprKind::Unary(Unary::Neg | Unary::BitNot, arg) => self.hint(arg),
             ExprKind::Struct(id, _) => Some(Type::Struct(*id)),
             ExprKind::Field(base, name) => {
@@ -383,6 +387,28 @@ impl<'a> Checker<'a> {
             ));
         }
         Ok(self.constant(ty, if negative { n.wrapping_neg() & mask } else { n }))
+    }
+
+    fn logical(&mut self, op: Logical, left: &Expr, right: &Expr) -> Result<Slot> {
+        let lhs = self.expr(left, Some(Type::Bool))?;
+        // An immutable left operand can be a parameter or a named local.
+        // Keep the result in its own slot so the right arm cannot overwrite it.
+        let result = self.slot(Type::Bool);
+        let end = self.label();
+        self.ir.body.push(Inst::Copy(result, lhs));
+        match op {
+            Logical::And => self.ir.body.push(Inst::JumpIfFalse(lhs, end)),
+            Logical::Or => {
+                let evaluate_right = self.label();
+                self.ir.body.push(Inst::JumpIfFalse(lhs, evaluate_right));
+                self.ir.body.push(Inst::Jump(end));
+                self.ir.body.push(Inst::Mark(evaluate_right));
+            }
+        }
+        let rhs = self.expr(right, Some(Type::Bool))?;
+        self.ir.body.push(Inst::Copy(result, rhs));
+        self.ir.body.push(Inst::Mark(end));
+        Ok(result)
     }
 
     fn expr(&mut self, expr: &Expr, expected: Option<Type>) -> Result<Slot> {
@@ -482,6 +508,7 @@ impl<'a> Checker<'a> {
                 self.ir.body.push(Inst::Unary(slot, *op, input));
                 slot
             }
+            ExprKind::Logical(op, left, right) => self.logical(*op, left, right)?,
             ExprKind::Binary(op, left, right) => {
                 let context = expected.filter(|ty| !op.is_comparison() && ty.integer());
                 let operand = context
