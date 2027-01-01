@@ -17,6 +17,7 @@ mod modules;
 mod parser;
 
 pub use diagnostic::{Diagnostic, Span};
+pub use lexer::token_listing;
 
 /// A type-checked program ready for the Linux x86-64 backend.
 #[derive(Debug)]

@@ -1,15 +1,17 @@
-# Inside rakitc 0.0.7
+# Inside rakitc 0.0.8
 
 The Rust bootstrap compiler builds a Rakit entry file and its imports into
-one Linux x86-64 program. The [library](../src/lib.rs) has two entry points.
+one Linux x86-64 program. The [library](../src/lib.rs) exposes three entry points.
 
 | Entry point | Imports | Result |
 | --- | --- | --- |
+| `token_listing(&str)` | None | A text listing of tokens or a `Diagnostic` |
 | `compile(&str)` | Embedded standard modules | A checked `Program` or a `Diagnostic` |
 | `compile_file(path)` | Standard and local modules | A checked `Program` or an error string identifying the source file |
 
 A checked program exposes `layout()`, `ir()` and `assembly()`. The driver
-uses `compile_file` and invokes external tools only for native builds.
+uses `compile_file` for all modes except `--emit tokens` and invokes
+external tools only for native builds.
 
 ## Compilation path
 
@@ -30,6 +32,26 @@ uses `compile_file` and invokes external tools only for native builds.
 | Code generation | [backend.rs](../src/backend.rs), [arithmetic.rs](../src/backend/arithmetic.rs) | Lay out stack frames and emit NASM instructions, calls and runtime checks |
 | Output | [main.rs](../src/main.rs) | Write text or invoke NASM and GNU ld, then install the result |
 | Error reporting | [diagnostic.rs](../src/diagnostic.rs) | Show the filename, one-based location, source line and caret range |
+
+## Compare token streams
+
+`rakitc --emit tokens` reads just the named file. It accepts incomplete
+syntax and unresolved imports as long as the input is lexically valid.
+Each line contains a half-open byte range, a token kind and the exact
+source spelling. The listing omits whitespace, comments and the internal
+end-of-file marker. For example, `"é"` at the beginning of a file
+produces `0..4 text "é"` because the character between the quotes occupies
+two UTF-8 bytes.
+
+The [Rakit example](../examples/lexer/main.rakit) checks
+[UTF-8](../examples/lexer/utf8.rakit), then passes the source and a
+mutable slice of 8,192 records to [the scanner](../examples/lexer/scan.rakit).
+It keeps the bytes in a single 64 KiB buffer. Each `Token` stores two
+`i32` offsets and a `u8` kind. With trailing padding the record occupies
+12 bytes, so the token array takes 96 KiB. Printing borrows each spelling
+from the input using the recorded offsets. The scanner reports lexical
+errors by byte offset and rejects an input that overflows either buffer
+before producing a listing. The Rust lexer uses growable storage.
 
 ## Loading and resolving imports
 
@@ -70,6 +92,14 @@ module. Functions can use a type declared later in the file. The parser
 uses precedence climbing for binary operators and limits both recursive
 descent and tree height. A long left-associative expression can produce a
 deep tree even when the parser uses little stack.
+
+The syntax tree uses `Element` for the contents of arrays, fixed array
+references and slices. `Element::Scalar` holds a scalar type.
+`Element::Struct` holds the index of a declaration in the program's
+struct table. Two declarations with identical layouts still denote
+different types. The resolver checks this index when a public signature
+mentions a struct, including through a slice or array reference, and
+rejects private types.
 
 The checker collects signatures before checking bodies, so functions can
 call one another in any order. It checks each initializer before introducing
@@ -262,9 +292,18 @@ At a branch join, the original binding is unavailable if any path reaching
 the join moved it. The checker rejects moves of an outer array or struct
 inside a loop.
 
+An array initializer or an indexed replacement can take a fresh struct
+literal or move a named struct into the array. In `[seed; 3]`, the checker
+consumes `seed` once and each element gets independent storage. Moving
+`items[i]` out of an array or slice would leave a hole, so the checker
+rejects that operation. Use `&items[i]` to borrow the struct or read a
+scalar field such as `items[i].tag`.
+
 The checker tracks shared and exclusive borrows by owner slot. A borrow
 of one element covers the whole array, and a borrow of one field covers
-the whole struct. A named borrow lasts until its block ends. A temporary
+the whole struct. For `&mut items[i].tag`, the temporary element pointer
+locates the field while the exclusive borrow covers all of `items`.
+A named borrow lasts until its block ends. A temporary
 reference argument stays borrowed through the remaining arguments and
 the call. Functions receive arrays and structs by reference and return
 only scalars. These rules require no runtime borrow table.
@@ -338,6 +377,59 @@ The multiplier in `lea` is the element width in bytes. An array of `u8`
 uses 1 and an array of `i64` uses 8. The same bounds check protects
 writes through `store` and borrows of elements.
 
+## Indexing and replacing structs
+
+The stride of a struct array is its element's full size, including any
+trailing padding. An array of `Header` uses 12 bytes per element. An array
+of `PackedHeader` uses 7. The same stride applies to slices, whose length
+always counts elements.
+
+This program returns 42. The slice starts at `pairs[1]`, so writing to
+`xs[1]` replaces `pairs[2]`.
+
+```rakit
+packed struct Pair { tag: u8, value: u16 }
+
+fn update(xs: &mut [Pair], i: i32) -> u16 {
+    xs[i] = Pair { tag: 3, value: 42 }
+    return xs[i].value
+}
+
+fn main() -> i32 {
+    let seed = Pair { tag: 1, value: 0 }
+    var pairs = [seed; 3]
+    return update(&mut pairs[1..], 1) as i32
+}
+```
+
+In `update`, the checker emits the destination bounds check before
+evaluating the replacement. The final field read has its own bounds check.
+
+```text
+fn update(%0: &mut [struct#0], %1: i32) -> u16 {
+  %2: &mut struct#0 = index_checked %0, %1
+  %3: u8 = const 3
+  %4: u16 = const 42
+  %5: struct#0 = {+0: %3, +1: %4}
+  store_struct %5 -> %2
+  %6: &struct#0 = index_checked %0, %1
+  %7: &u16 = field_addr %6 + 1
+  %8: u16 = load %7
+  return %8
+}
+```
+
+The x86-64 addressing modes support scales of 1, 2, 4 and 8. For any
+other stride, the backend multiplies the checked, zero-extended index in
+`rax` by the stride and adds the base address. For `Pair`, this gives
+`base + i * 3`. The `value` field starts one byte further on. Slicing
+uses the same calculation for the start and preserves the count in `edx`.
+
+For a list of struct initializers, `InitArray` copies each source slot to
+its position in the array. `StoreStruct` copies one slot to the checked
+address. Both use `rep movsb` for the full struct size. Padding has no
+language-level value and cannot be read through a field.
+
 ## Repeated arrays and borrowed slices
 
 For `var buf: [u8; 4096] = [0; 4096]`, the checker evaluates the
@@ -347,6 +439,12 @@ sets `ecx` to the element count. It clears the direction flag and fills
 the buffer with `rep stosb`. Wider elements use `stosw`, `stosd` or
 `stosq`. Each element occupies distinct storage. The count must be a
 literal from 1 through 65,536.
+
+For the `pairs` array above, `main` emits `%3: [struct#0; 3] = repeat %2`.
+The backend loads the element count into `r8d` and loops over the array.
+Each iteration reloads the same source address, copies one struct with
+`rep movsb` and leaves `rdi` pointing to the next element. The amount of
+generated code stays constant as the array grows.
 
 A slice borrows a contiguous range of an array, fixed array reference
 or another slice. For `&buf[start..end]`, the checker evaluates the two
@@ -537,6 +635,10 @@ higher addresses from the start of their slot.
 Each function saves `rbp` and rounds its slot area up to 16 bytes for
 call alignment. The checker uses the backend's `frame_size` calculation
 to reject a padded slot area larger than **1 MiB per function**. This
+includes temporary slots for struct initializers as well as the array
+itself. Size multiplication and addition saturate on overflow. Failed
+alignment calculations also produce the maximum size, so a large
+declaration cannot wrap around to a small frame. The
 limit excludes the return address, saved frame pointer and helper-local
 storage such as the path buffer in `fs.open`. Deep recursion can still
 exhaust the process stack. The backend marks the stack non-executable.
@@ -592,6 +694,8 @@ values inside Rakit before reducing the outcome to a small exit code.
 | [Cast tests](../tests/casts.rs) | All 64 integer type pairs, boundary values, traps and single evaluation |
 | [Module tests](../tests/modules.rs) | Import resolution, aliases, visibility, cycles and diagnostic locations |
 | [Slice tests](../tests/slices.rs) | Repeated arrays, range checks, nested borrows and register limits |
+| [Struct array tests](../tests/struct_arrays.rs) | Padded and packed strides, field borrows, moves, indexed replacement and frame limits |
+| [Lexer comparison](../tests/lexer_parity.rs) | Match spellings, byte ranges, kinds and error offsets against the Rust lexer, and check UTF-8 and capacity limits |
 | [Stream tests](../tests/streams.rs) | Binary data, partial reads, EOF, empty buffers and descriptor failures |
 | [Process tests](../tests/process.rs) | Byte literals, argument indexing, non-UTF-8 arguments and standard error |
 | [File tests](../tests/files.rs) | Binary file reads, path validation, descriptor errors and short reads |
@@ -603,14 +707,15 @@ values inside Rakit before reducing the outcome to a small exit code.
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.7 adds
-   deferred calls, file creation and append operations. Rakit implements
-   the file copy and write loops as well as math, ASCII and bit helpers. Keep
-   accepted and rejected programs as a common test suite for future compilers.
-2. **Stage 1, planned.** Extend Rakit with facilities for representing
-   syntax trees and managing compiler data. Write a second compiler in
-   Rakit. Build it with Stage 0 and run the same tests with
-   both compilers.
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.8 supports
+   arrays and slices of structs. The [lexer example](../examples/lexer/main.rakit)
+   uses them to store tokens in Rakit. Tests compare its output against
+   the [Rust lexer](../src/lexer.rs) on every example and standard module.
+2. **Stage 1, planned.** Extend the Rakit lexer to handle larger inputs
+   and integrate it with a parser. Implement name resolution,
+   type checking, IR generation and the backend in Rakit. Build that
+   compiler with Stage 0 and run the same accepted and rejected programs
+   through both compilers.
 3. **Stage 2, planned.** Use the Stage 1 binary to rebuild its Rakit sources.
    Run the tests again and compare normalized IR, emitted assembly and
    executable behavior across generations. Investigate any unexpected

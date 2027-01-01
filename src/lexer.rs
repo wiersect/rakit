@@ -142,6 +142,30 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
     Ok(tokens)
 }
 
+/// List each token's half-open byte range, kind and original spelling.
+/// This scans one source file without parsing it or following imports.
+pub fn token_listing(source: &str) -> Result<String, Diagnostic> {
+    use std::fmt::Write;
+    let mut output = String::new();
+    for token in lex(source)? {
+        let label = match token.kind {
+            Kind::Name => "name",
+            Kind::Text => "text",
+            Kind::Integer => "integer",
+            Kind::Keyword => "keyword",
+            Kind::Symbol => "symbol",
+            Kind::Eof => break,
+        };
+        writeln!(
+            output,
+            "{}..{} {label} {}",
+            token.span.start, token.span.end, token.text
+        )
+        .expect("writing to a string cannot fail");
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

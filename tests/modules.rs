@@ -102,6 +102,114 @@ fn shared_imports_keep_one_type_identity_and_distinct_private_helpers() {
 }
 
 #[test]
+fn imported_struct_arrays_keep_layout_and_identity_across_module_aliases() {
+    let dir = project(&[
+        (
+            "model.rakit",
+            "pub struct Sample { tag: u8, value: i32 }
+             pub packed struct Packet { tag: u8, value: i32 }",
+        ),
+        (
+            "codec/encode.rakit",
+            "import model as types
+             pub fn write(dst: &mut [types.Packet], src: &[types.Sample; 2]) -> i32 {
+                 dst[0] = types.Packet { tag: src[1].tag, value: src[1].value }
+                 dst[1].value = src[0].value
+                 return dst.len
+             }",
+        ),
+        (
+            "codec/decode.rakit",
+            "import model
+             pub fn read(src: &[model.Packet; 3], dst: &mut [model.Sample]) -> i32 {
+                 dst[0].value = src[1].value + src[2].value
+                 return src[1].tag as i32
+             }",
+        ),
+        (
+            "main.rakit",
+            "import codec.encode
+             import codec.decode
+             import model as data
+             fn main() -> i32 {
+                 var samples: [data.Sample; 2] = [
+                     data.Sample { tag: 1, value: 10 },
+                     data.Sample { tag: 17, value: 32 }
+                 ]
+                 var packets: [data.Packet; 3] = [data.Packet { tag: 0, value: -1 }; 3]
+                 io.println(encode.write(&mut packets[1..], &samples))
+                 io.println(decode.read(&packets, &mut samples[1..]))
+                 io.println(packets[0].value)
+                 io.println(samples[0].value)
+                 io.println(samples[1].value)
+                 return 0
+             }",
+        ),
+    ]);
+    let program = compile_file(dir.0.join("app/main.rakit")).unwrap();
+    let layout = program.layout();
+    assert_eq!(layout.matches("model.Sample (size 8, align 4)").count(), 1);
+    assert_eq!(layout.matches("model.Packet (size 5, align 1)").count(), 1);
+    run(&dir, "2\n17\n-1\n10\n42\n");
+}
+
+#[test]
+fn public_signatures_cannot_expose_private_sequence_elements() {
+    for ty in ["&[Item]", "&mut [Item]", "&[Item; 2]", "&mut [Item; 2]"] {
+        let library = format!(
+            "import other
+             packed struct Item {{ n: i32 }}
+             pub fn count(items: {ty}) -> i32 {{ return items.len }}"
+        );
+        check_error(
+            &[
+                ("main.rakit", "import library fn main() -> i32 { return 0 }"),
+                ("other.rakit", "pub struct Item { n: i32 }"),
+                ("library.rakit", &library),
+            ],
+            "a public signature cannot expose a private struct",
+        );
+    }
+}
+
+#[test]
+fn identical_struct_names_and_layouts_in_different_modules_remain_distinct() {
+    let definition = "pub struct Item { value: i32 }";
+    let left = format!(
+        "{definition}
+         pub fn fixed(xs: &[Item; 2]) -> i32 {{ return xs.len }}
+         pub fn slice(xs: &mut [Item]) -> i32 {{ return xs.len }}"
+    );
+    for (call, expected) in [
+        (
+            "left.fixed(&xs)",
+            "expected &[left.Item; 2], found &[right.Item; 2]",
+        ),
+        (
+            "left.slice(&mut xs[..])",
+            "expected &mut [left.Item], found &mut [right.Item]",
+        ),
+    ] {
+        let main = format!(
+            "import left
+             import right as data
+             fn main() -> i32 {{
+                 var xs = [data.Item {{ value: 1 }}; 2]
+                 return {call}
+             }}"
+        );
+        check_error(
+            &[
+                ("main.rakit", &main),
+                ("left.rakit", &left),
+                ("right.rakit", definition),
+            ],
+            expected,
+        );
+    }
+}
+
+#[test]
 fn telemetry_example_works_away_from_the_source_tree() {
     let dir = project(&[
         (

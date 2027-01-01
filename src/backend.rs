@@ -8,7 +8,7 @@ mod sequences;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::ast::Type;
+use crate::ast::{Element, Type};
 use crate::ir::{Function, Inst, Slot};
 use crate::layout::Layout;
 
@@ -131,13 +131,25 @@ rakit_exit:
     out
 }
 
+// A struct's stride includes its trailing alignment padding. Packed structs
+// have alignment one and can have strides that are not powers of two.
+fn element_layout(element: Element, layouts: &[Layout]) -> (usize, usize) {
+    match element {
+        Element::Scalar(s) => (s.bytes(), s.bytes()),
+        Element::Struct(id) => (layouts[id].size, layouts[id].align),
+    }
+}
+
 // Offsets grow down from rbp. Each offset locates the lowest address of
 // its slot. Fields and array elements then run toward higher addresses.
 fn slot_offsets<'a>(slots: &'a [Type], layouts: &'a [Layout]) -> impl Iterator<Item = usize> + 'a {
     slots.iter().scan(0usize, |used, &ty| {
         let (size, alignment) = match ty {
-            Type::Struct(id) => (layouts[id].size, layouts[id].align),
-            Type::Array(s, _) => (ty.bytes(), s.bytes()),
+            Type::Struct(id) => element_layout(Element::Struct(id), layouts),
+            Type::Array(element, len) => {
+                let (stride, align) = element_layout(element, layouts);
+                (stride.saturating_mul(len), align)
+            }
             Type::Slice(..) => (ty.bytes(), 8),
             _ => (ty.bytes(), ty.bytes()),
         };
@@ -262,14 +274,27 @@ fn emit_function(
             Inst::Copy(dst, src) => copy_scalar(out, f.slots[src], offset(src), offset(dst)),
             Inst::Cast(dst, src) => cast(out, f.slots[src], offset(src), f.slots[dst], offset(dst)),
             Inst::InitArray(dst, ref values) => {
-                let stride = f.slots[dst].element().unwrap().bytes();
-                for (i, &src) in values.iter().enumerate() {
-                    copy_scalar(out, f.slots[src], offset(src), offset(dst) - i * stride);
+                let element = f.slots[dst].element().unwrap();
+                let (stride, _) = element_layout(element, layouts);
+                if let Element::Struct(_) = element {
+                    writeln!(out, "    lea rdi, [rbp - {}]\n    cld", offset(dst)).unwrap();
+                    for &src in values {
+                        sequences::copy_struct(out, offset(src), stride);
+                    }
+                } else {
+                    for (i, &src) in values.iter().enumerate() {
+                        copy_scalar(out, f.slots[src], offset(src), offset(dst) - i * stride);
+                    }
                 }
             }
-            Inst::Repeat(dst, value) => {
-                sequences::repeat(out, f.slots[dst], offset(dst), offset(value))
-            }
+            Inst::Repeat(dst, value) => sequences::repeat(
+                out,
+                f.slots[dst],
+                offset(dst),
+                offset(value),
+                layouts,
+                index,
+            ),
             Inst::InitStruct(dst, ref fields) => {
                 for &(field, src) in fields {
                     copy_scalar(out, f.slots[src], offset(src), offset(dst) - field);
@@ -297,6 +322,7 @@ fn emit_function(
                     offset(base),
                     offset(subscript),
                     offset(dst),
+                    layouts,
                 );
             }
             Inst::Slice(dst, base, start, end) => {
@@ -307,6 +333,7 @@ fn emit_function(
                     offset(start),
                     offset(end),
                     offset(dst),
+                    layouts,
                 );
             }
             Inst::Len(dst, base) => {
@@ -328,6 +355,11 @@ fn emit_function(
                 writeln!(out, "    mov rax, [rbp - {}]", offset(ptr)).unwrap();
                 writeln!(out, "    mov {c}, [rbp - {}]", offset(value)).unwrap();
                 writeln!(out, "    mov [rax], {c}").unwrap();
+            }
+            Inst::StoreStruct(ptr, value) => {
+                let id = f.slots[value].struct_id().unwrap();
+                writeln!(out, "    mov rdi, [rbp - {}]\n    cld", offset(ptr)).unwrap();
+                sequences::copy_struct(out, offset(value), layouts[id].size);
             }
             Inst::Unary(dst, op, operand) => {
                 let ty = f.slots[operand];
@@ -397,7 +429,7 @@ fn emit_function(
 #[cfg(test)]
 mod tests {
     use super::{frame_size, slot_offsets};
-    use crate::ast::{Scalar, Type};
+    use crate::ast::{Element, Scalar, Type};
     use crate::compile;
 
     #[test]
@@ -429,8 +461,8 @@ mod tests {
         let slots = [
             Type::Bool,
             Type::Ref(Scalar::U32, true),
-            Type::Array(Scalar::I32, 3),
-            Type::ArrayRef(Scalar::I32, 3, false),
+            Type::Array(Element::Scalar(Scalar::I32), 3),
+            Type::ArrayRef(Element::Scalar(Scalar::I32), 3, false),
             Type::U32,
         ];
         assert_eq!(
@@ -440,7 +472,10 @@ mod tests {
         assert_eq!(frame_size(&slots, &[]), 48);
         assert_eq!(frame_size(&[], &[]), 0);
         assert_eq!(
-            frame_size(&[Type::Array(Scalar::I32, usize::MAX)], &[]),
+            frame_size(
+                &[Type::Array(Element::Scalar(Scalar::I32), usize::MAX)],
+                &[]
+            ),
             usize::MAX
         );
     }
@@ -449,9 +484,9 @@ mod tests {
     fn slices_use_aligned_pointer_count_pairs_in_mixed_calls() {
         let slots = [
             Type::U8,
-            Type::Slice(Scalar::U8, false),
+            Type::Slice(Element::Scalar(Scalar::U8), false),
             Type::U64,
-            Type::Slice(Scalar::I32, true),
+            Type::Slice(Element::Scalar(Scalar::I32), true),
         ];
         let offsets: Vec<_> = slot_offsets(&slots, &[]).collect();
         assert_eq!(offsets, [1, 24, 32, 48]);
@@ -585,8 +620,7 @@ mod tests {
         assert!(check < access);
     }
 
-    #[test]
-    fn natural_alignment_and_packed_structs_share_one_frame() {
+    fn record_layouts() -> [crate::layout::Layout; 2] {
         use crate::ast::{Name, StructDef};
         use crate::layout::Layout;
         use crate::Span;
@@ -604,12 +638,17 @@ mod tests {
             })
             .unwrap()
         };
-        let layouts = [layout(false), layout(true)];
+        [layout(false), layout(true)]
+    }
+
+    #[test]
+    fn natural_alignment_and_packed_structs_share_one_frame() {
+        let layouts = record_layouts();
         let slots = [
             Type::U8,
             Type::Struct(1),
             Type::Struct(0),
-            Type::Array(Scalar::I16, 3),
+            Type::Array(Element::Scalar(Scalar::I16), 3),
             Type::StructRef(0, false),
             Type::U64,
         ];
@@ -618,6 +657,50 @@ mod tests {
             [1, 10, 32, 38, 48, 56]
         );
         assert_eq!(frame_size(&slots, &layouts), 64);
+    }
+
+    #[test]
+    fn arrays_use_record_stride_but_borrowed_views_have_fixed_size() {
+        let layouts = record_layouts();
+        let natural = Element::Struct(0);
+        let packed = Element::Struct(1);
+        let slots = [
+            Type::U8,
+            Type::Array(packed, 3),
+            Type::Array(natural, 3),
+            Type::ArrayRef(natural, 3, false),
+            Type::Slice(packed, true),
+        ];
+        assert_eq!(
+            slot_offsets(&slots, &layouts).collect::<Vec<_>>(),
+            [1, 28, 80, 88, 104]
+        );
+        assert_eq!(frame_size(&slots, &layouts), 112);
+        let full = Type::Array(natural, 65_536);
+        assert_eq!(frame_size(&[full], &layouts), 1 << 20);
+        assert!(frame_size(&[full, Type::U8], &layouts) > 1 << 20);
+        assert_eq!(
+            frame_size(&[Type::Array(packed, usize::MAX)], &layouts),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn packed_record_repeats_stay_compact_and_indices_use_byte_strides() {
+        let asm = compile(
+            "packed struct Pair { tag: u8, value: u16 }
+             fn get(xs: &[Pair], i: i32) -> i32 { return xs[i].value as i32 }
+             fn main() -> i32 {
+                 let pairs = [Pair { tag: 1, value: 2 }; 65536]
+                 return get(&pairs[1..], 0)
+             }",
+        )
+        .unwrap()
+        .assembly();
+        assert_eq!(asm.matches("rep movsb").count(), 1);
+        assert_eq!(asm.matches("imul rax, rax, 3\n").count(), 2);
+        let bounds = asm.find("jae rakit_bounds").unwrap();
+        assert!(bounds < asm.find("imul rax, rax, 3").unwrap());
     }
 
     #[test]

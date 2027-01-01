@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    Binary, Constant, Expr, ExprKind, Function, Module, Name, Scalar, Stmt, StmtKind, StructDef,
-    Type, Unary,
+    Binary, Constant, Element, Expr, ExprKind, Function, Module, Name, Scalar, Stmt, StmtKind,
+    StructDef, Type, Unary,
 };
 use crate::diagnostic::{Diagnostic, Span};
 use crate::lexer::{Kind, Token};
@@ -186,26 +186,28 @@ impl<'s> Parser<'s, '_> {
         Ok(scalar)
     }
 
+    fn element(&mut self) -> Result<Element> {
+        let token = self.current();
+        if token.kind != Kind::Name {
+            return self
+                .scalar()
+                .map(Element::Scalar)
+                .map_err(|_| self.expected("a scalar or struct type"));
+        }
+        let name = if self.tokens[self.pos + 1].text == "." {
+            self.pos += 1;
+            self.qualified(token)?
+        } else {
+            self.name()?
+        };
+        self.struct_id(&name).map(Element::Struct)
+    }
+
     fn ty(&mut self) -> Result<Type> {
         let borrowed = self.take("&");
         let mutable = borrowed && self.take("mut");
-        if self.current().kind == Kind::Name {
-            let token = self.current();
-            let name = if self.tokens[self.pos + 1].text == "." {
-                self.pos += 1;
-                self.qualified(token)?
-            } else {
-                self.name()?
-            };
-            let id = self.struct_id(&name)?;
-            return Ok(if borrowed {
-                Type::StructRef(id, mutable)
-            } else {
-                Type::Struct(id)
-            });
-        }
         let array = self.take("[");
-        let scalar = self.scalar()?;
+        let element = self.element()?;
         if array {
             if self.current().text == "]" {
                 if !borrowed {
@@ -215,20 +217,23 @@ impl<'s> Parser<'s, '_> {
                     ));
                 }
                 self.pos += 1;
-                return Ok(Type::Slice(scalar, mutable));
+                return Ok(Type::Slice(element, mutable));
             }
             self.expect(";")?;
             let len = self.array_length()?;
             self.expect("]")?;
             Ok(if borrowed {
-                Type::ArrayRef(scalar, len, mutable)
+                Type::ArrayRef(element, len, mutable)
             } else {
-                Type::Array(scalar, len)
+                Type::Array(element, len)
             })
         } else if borrowed {
-            Ok(Type::Ref(scalar, mutable))
+            Ok(match element {
+                Element::Scalar(s) => Type::Ref(s, mutable),
+                Element::Struct(id) => Type::StructRef(id, mutable),
+            })
         } else {
-            Ok(scalar.into())
+            Ok(element.into())
         }
     }
 
@@ -1009,10 +1014,66 @@ mod tests {
     }
 
     #[test]
+    fn sequences_resolve_forward_and_imported_struct_element_types() {
+        let module = imported(
+            "fn fill(dst: &mut [wire.Packet], fixed: &[Local; 3], src: &[Local]) -> i32 {
+                let local: [Local; 3] = [Local { x: 0 }; 3]
+                var data: [wire.Packet; 1] = [wire.Packet { tag: 7 }]
+                let all: &mut [wire.Packet; 1] = &mut data
+                dst[0] = wire.Packet { tag: 1 }
+                dst[0].tag = fixed[1].x
+                let p = &mut dst[0].tag
+                return src.len
+            }
+            packed struct Local { x: u8 }",
+        )
+        .unwrap();
+        let f = &module.functions[0];
+        let imported = Element::Struct(3);
+        let local = Element::Struct(7);
+        assert_eq!(f.params[0].1, Type::Slice(imported, true));
+        assert_eq!(f.params[1].1, Type::ArrayRef(local, 3, false));
+        assert_eq!(f.params[2].1, Type::Slice(local, false));
+        assert!(matches!(&f.body[0].kind, StmtKind::Let(_, Some(ty), expr)
+            if *ty == Type::Array(local, 3) && matches!(expr.kind, ExprKind::Repeat(_, 3))));
+        assert!(matches!(&f.body[1].kind, StmtKind::Var(_, Some(ty), expr)
+            if *ty == Type::Array(imported, 1) && matches!(expr.kind, ExprKind::Array(_))));
+        assert!(matches!(&f.body[2].kind, StmtKind::Let(_, Some(ty), _)
+            if *ty == Type::ArrayRef(imported, 1, true)));
+        assert!(matches!(&f.body[3].kind, StmtKind::Assign(target, value)
+            if matches!(target.kind, ExprKind::Index(..)) && matches!(value.kind, ExprKind::Struct(3, _))));
+        assert!(matches!(&f.body[4].kind, StmtKind::Assign(target, _)
+            if matches!(&target.kind, ExprKind::Field(base, field)
+                if matches!(base.kind, ExprKind::Index(..)) && field.text == "tag")));
+        assert!(matches!(&f.body[5].kind, StmtKind::Let(_, _, value)
+            if matches!(&value.kind, ExprKind::Borrow(true, arg)
+                if matches!(arg.kind, ExprKind::Field(..)))));
+    }
+
+    #[test]
+    fn sequences_reject_nested_arrays_references_and_bare_slices() {
+        for ty in [
+            "[wire.Packet]",
+            "[&wire.Packet; 2]",
+            "&mut [&wire.Packet]",
+            "[[wire.Packet; 2]; 2]",
+            "&[[wire.Packet; 2]]",
+            "&mut [wire.Packet; 0]",
+        ] {
+            let source = format!("fn f(x: {ty}) -> i32 {{ return 0 }}");
+            assert!(imported(&source).is_err(), "{ty}");
+        }
+        assert!(imported("struct Bad { items: [wire.Packet; 1] }").is_err());
+    }
+
+    #[test]
     fn inaccessible_qualified_structs_are_rejected() {
         for input in [
             "fn f(x: &unknown.Packet) -> i32 {}",
             "fn f(x: &wire.Hidden) -> i32 {}",
+            "fn f(x: &mut [unknown.Packet]) -> i32 {}",
+            "fn f(x: &[wire.Hidden; 3]) -> i32 {}",
+            "fn f() -> i32 { let x: [Missing; 1] = [0] return 0 }",
             "fn f() -> i32 { let x = wire.Hidden { tag: 0 } return 0 }",
             "const N: i32 = size_of(wire.Hidden)",
         ] {
@@ -1217,16 +1278,25 @@ mod tests {
         )
         .unwrap();
         let f = &module.functions[0];
-        assert_eq!(f.params[0].1, Type::Slice(Scalar::U8, false));
-        assert_eq!(f.params[1].1, Type::Slice(Scalar::I16, true));
-        assert_eq!(f.params[2].1, Type::ArrayRef(Scalar::Bool, 4, false));
+        assert_eq!(
+            f.params[0].1,
+            Type::Slice(Element::Scalar(Scalar::U8), false)
+        );
+        assert_eq!(
+            f.params[1].1,
+            Type::Slice(Element::Scalar(Scalar::I16), true)
+        );
+        assert_eq!(
+            f.params[2].1,
+            Type::ArrayRef(Element::Scalar(Scalar::Bool), 4, false)
+        );
         assert!(matches!(
             f.body[0].kind,
-            StmtKind::Let(_, Some(Type::Slice(Scalar::U8, false)), _)
+            StmtKind::Let(_, Some(Type::Slice(Element::Scalar(Scalar::U8), false)), _)
         ));
         assert!(matches!(
             f.body[1].kind,
-            StmtKind::Let(_, Some(Type::Slice(Scalar::I16, true)), _)
+            StmtKind::Let(_, Some(Type::Slice(Element::Scalar(Scalar::I16), true)), _)
         ));
         for ty in ["[u8]", "mut [i16]", "&[]", "&[&u8]", "&[u8;]", "&[[i8; 2]]"] {
             assert!(
@@ -1316,7 +1386,9 @@ mod tests {
         )
         .unwrap();
         let body = &module.functions[0].body;
-        let StmtKind::Let(_, Some(Type::Slice(Scalar::U8, false)), value) = &body[0].kind else {
+        let StmtKind::Let(_, Some(Type::Slice(Element::Scalar(Scalar::U8), false)), value) =
+            &body[0].kind
+        else {
             panic!()
         };
         assert!(matches!(&value.kind, ExprKind::Text(s) if s == "A\0β\n"));
@@ -1448,12 +1520,17 @@ mod tests {
         let f = &functions.functions[0];
         assert_eq!(f.params[0].1, Type::Ref(Scalar::I32, false));
         assert_eq!(f.params[1].1, Type::Ref(Scalar::U32, true));
-        assert_eq!(f.params[2].1, Type::ArrayRef(Scalar::Bool, 1, false));
+        assert_eq!(
+            f.params[2].1,
+            Type::ArrayRef(Element::Scalar(Scalar::Bool), 1, false)
+        );
         assert_eq!(
             f.params[3].1,
-            Type::ArrayRef(Scalar::I32, MAX_ARRAY_LENGTH, true)
+            Type::ArrayRef(Element::Scalar(Scalar::I32), MAX_ARRAY_LENGTH, true)
         );
-        let StmtKind::Var(_, Some(Type::Array(Scalar::I32, 3)), expr) = &f.body[0].kind else {
+        let StmtKind::Var(_, Some(Type::Array(Element::Scalar(Scalar::I32), 3)), expr) =
+            &f.body[0].kind
+        else {
             panic!("expected a mutable fixed array")
         };
         assert!(matches!(&expr.kind, ExprKind::Array(values) if values.len() == 3));

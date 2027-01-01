@@ -34,6 +34,7 @@ pub enum Inst {
     IndexAddr(Slot, Slot, Slot),
     Load(Slot, Slot),
     Store(Slot, Slot),
+    StoreStruct(Slot, Slot),
     Unary(Slot, Unary, Slot),
     Binary(Slot, Binary, Slot, Slot),
     Call(Slot, String, Vec<Slot>),
@@ -109,6 +110,7 @@ impl std::fmt::Display for Function {
                     self.slots[*dst]
                 )?,
                 Load(dst, src) => writeln!(f, "  %{dst}: {} = load %{src}", self.slots[*dst])?,
+                StoreStruct(ptr, src) => writeln!(f, "  store_struct %{src} -> %{ptr}")?,
                 Store(ptr, src) => writeln!(f, "  store %{src} -> %{ptr}")?,
                 Slice(dst, base, start, end) => writeln!(
                     f,

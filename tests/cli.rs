@@ -141,3 +141,39 @@ fn layout_is_reported_in_bytes_without_the_native_toolchain() {
         "Header (size 12, align 4)\n  +0  flags: u8\n  +4  sequence: u32\n  +8  length: u16\nPackedHeader (size 7, align 1)\n  +0  flags: u8\n  +1  sequence: u32\n  +5  length: u16\n");
     assert!(!dir.0.join("layout").exists());
 }
+
+#[test]
+fn tokens_preserve_source_spelling_and_byte_offsets_without_resolving_imports() {
+    let dir = TempDir::new();
+    let src = dir.0.join("part.rakit");
+    fs::write(&src, "import missing // ignored\n\"é\\n\"..0Xf; let").unwrap();
+    let expected = concat!(
+        "0..6 keyword import\n",
+        "7..14 name missing\n",
+        "26..32 text \"é\\n\"\n",
+        "32..34 symbol ..\n",
+        "34..37 integer 0Xf\n",
+        "37..38 symbol ;\n",
+        "39..42 keyword let\n",
+    );
+    let out = invoke(&dir, &["--emit", "tokens", "part.rakit"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, expected.as_bytes());
+    assert!(out.stderr.is_empty());
+
+    let args = &["--emit", "tokens", "part.rakit", "-o", "tokens.txt"];
+    let out = invoke(&dir, args);
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty());
+    fs::write(src, "let n = 0x").unwrap();
+    let err = invoke(&dir, args);
+    assert!(!err.status.success());
+    assert!(err.stdout.is_empty());
+    assert!(String::from_utf8(err.stderr)
+        .unwrap()
+        .contains("part.rakit:1:9: error: expected hexadecimal digits"));
+    assert_eq!(
+        fs::read_to_string(dir.0.join("tokens.txt")).unwrap(),
+        expected
+    );
+}

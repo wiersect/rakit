@@ -76,21 +76,7 @@ impl<'a> Checker<'a> {
             ExprKind::Var(_)
                 if matches!(self.hint(value), Some(Type::Array(..) | Type::Struct(_))) =>
             {
-                let (old, owner) = self.place(value)?;
-                self.access(owner.slot, true, value.span)?;
-                if owner.loop_depth < self.loops.len() {
-                    let kind = if self.ir.slots[owner.slot].struct_id().is_some() {
-                        "struct"
-                    } else {
-                        "array"
-                    };
-                    return Err(Diagnostic::new(
-                        value.span,
-                        format!("cannot move an outer {kind} inside a loop, borrow it instead"),
-                    ));
-                }
-                self.moved.insert(old);
-                owner.slot
+                self.move_owned(value)?
             }
             _ => {
                 let src = self.expr(value, annotation)?;
@@ -107,6 +93,52 @@ impl<'a> Checker<'a> {
         };
         self.require(slot, annotation, value.span)?;
         self.bind(name, slot, mutable)
+    }
+
+    fn move_owned(&mut self, value: &'a Expr) -> Result<Slot> {
+        let (old, owner) = self.place(value)?;
+        self.access(owner.slot, true, value.span)?;
+        if owner.loop_depth < self.loops.len() {
+            let kind = if self.ir.slots[owner.slot].struct_id().is_some() {
+                "struct"
+            } else {
+                "array"
+            };
+            return Err(Diagnostic::new(
+                value.span,
+                format!("cannot move an outer {kind} inside a loop, borrow it instead"),
+            ));
+        }
+        self.moved.insert(old);
+        Ok(owner.slot)
+    }
+
+    /// Array elements accept a fresh literal or an owned struct. An indexed
+    /// read would leave a hole in the source array, so it is never a move.
+    pub(super) fn struct_value(&mut self, value: &'a Expr, id: usize) -> Result<Slot> {
+        let src = match &value.kind {
+            ExprKind::Struct(kind, fields) => self.init_struct(*kind, fields, value.span)?,
+            ExprKind::Var(_) if matches!(self.hint(value), Some(Type::Struct(_))) => {
+                self.move_owned(value)?
+            }
+            ExprKind::Index(..) => {
+                return Err(Diagnostic::new(
+                    value.span,
+                    "cannot move a struct out of an array or slice, borrow the element instead",
+                ));
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    value.span,
+                    format!(
+                        "expected a {} struct literal or a named struct to move",
+                        self.layouts[id].name
+                    ),
+                ))
+            }
+        };
+        self.require(src, Some(Type::Struct(id)), value.span)?;
+        Ok(src)
     }
 
     fn init_struct(
@@ -149,29 +181,37 @@ impl<'a> Checker<'a> {
         name: &Name,
         write: bool,
     ) -> Result<(Slot, Slot)> {
-        let (_, binding) = self.place(base)?;
-        let slot = binding.slot;
-        let (id, writable) = match self.ir.slots[slot] {
-            Type::Struct(id) => (id, binding.mutable),
-            Type::StructRef(id, mutable) => (id, mutable),
-            _ => {
-                return Err(Diagnostic::new(
-                    base.span,
-                    "field access requires a struct or struct reference",
-                ))
-            }
+        // For records[i].field, the temporary element pointer supplies
+        // the address, but loans still belong to the entire sequence.
+        let (slot, owner, writable) = if let ExprKind::Index(sequence, index) = &base.kind {
+            let (ptr, owner) = self.index_address(sequence, index, write)?;
+            (ptr, owner, write)
+        } else {
+            let (_, binding) = self.place(base)?;
+            let slot = binding.slot;
+            let writable = match self.ir.slots[slot] {
+                Type::StructRef(_, mutable) => mutable,
+                _ => binding.mutable,
+            };
+            self.access(slot, write, base.span)?;
+            (slot, slot, writable)
         };
+        let id = self.ir.slots[slot].struct_id().ok_or_else(|| {
+            Diagnostic::new(
+                base.span,
+                "field access requires a struct or struct reference",
+            )
+        })?;
         if write && !writable {
             return Err(Diagnostic::new(
                 base.span,
                 "cannot modify an immutable struct or shared struct reference",
             ));
         }
-        self.access(slot, write, base.span)?;
         let field = self.layouts[id].field(name)?;
         let ptr = self.slot(Type::Ref(field.ty, write));
         self.ir.body.push(Inst::FieldAddr(ptr, slot, field.offset));
-        Ok((ptr, slot))
+        Ok((ptr, owner))
     }
 
     pub(super) fn read_binding(&mut self, expr: &Expr) -> Result<Slot> {
@@ -199,7 +239,7 @@ impl<'a> Checker<'a> {
         Ok(dst)
     }
 
-    pub(super) fn assign(&mut self, target: &Expr, value: &Expr) -> Result<()> {
+    pub(super) fn assign(&mut self, target: &Expr, value: &'a Expr) -> Result<()> {
         let ptr = match &target.kind {
             ExprKind::Var(_) => {
                 let (name, binding) = self.place(target)?;
@@ -226,6 +266,11 @@ impl<'a> Checker<'a> {
             ExprKind::Deref(ptr) => self.deref(ptr, true)?,
             _ => return Err(Diagnostic::new(target.span, "invalid assignment target")),
         };
+        if let Type::StructRef(id, true) = self.ir.slots[ptr] {
+            let src = self.struct_value(value, id)?;
+            self.ir.body.push(Inst::StoreStruct(ptr, src));
+            return Ok(());
+        }
         let Type::Ref(s, true) = self.ir.slots[ptr] else {
             unreachable!()
         };

@@ -1,9 +1,9 @@
 //! Shared signatures for the module loader, type checker and IR lowering.
-use crate::ast::{Scalar, Type};
+use crate::ast::{Element, Scalar, Type};
 use crate::ir::{Inst, OpenMode, Slot};
 
-pub const BYTES: Type = Type::Slice(Scalar::U8, false);
-const BUFFER: Type = Type::Slice(Scalar::U8, true);
+pub const BYTES: Type = Type::Slice(Element::Scalar(Scalar::U8), false);
+const BUFFER: Type = Type::Slice(Element::Scalar(Scalar::U8), true);
 
 pub struct Builtin {
     name: &'static str,

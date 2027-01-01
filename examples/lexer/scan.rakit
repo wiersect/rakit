@@ -1,0 +1,164 @@
+import std.ascii
+import std.bytes
+
+// Store offsets into the original source so each token has a fixed size.
+pub struct Token {
+    start: i32,
+    end: i32,
+    kind: u8,
+}
+
+pub const NAME: u8 = 1
+pub const KEYWORD: u8 = 2
+pub const INTEGER: u8 = 3
+pub const TEXT: u8 = 4
+pub const SYMBOL: u8 = 5
+
+pub const INVALID: i32 = -1
+pub const FULL: i32 = -2
+
+fn starts_name(b: u8) -> bool {
+    if b == 95 { return true } // underscore
+    return ascii.is_alpha(b)
+}
+
+fn word_kind(word: &[u8]) -> u8 {
+    // Each entry ends in a space, including the last one.
+    let words = "import pub const as fn struct let var mut defer return if else while break continue true false bool i8 u8 i16 u16 i32 u32 i64 u64 "
+    var start = 0
+    while start < words.len {
+        let end = start + bytes.find(&words[start..], ascii.SPACE)
+        if bytes.equal(word, &words[start..end]) { return KEYWORD }
+        start = end + 1
+    }
+    return NAME
+}
+
+fn number_end(src: &[u8], start: i32) -> i32 {
+    var i = start + 1
+    var hex = false
+    if src[start] == 48 {
+        if i < src.len {
+            hex = ascii.to_lower(src[i]) == 120 // x
+        }
+    }
+    if hex {
+        i = i + 1
+        let first = i
+        while i < src.len {
+            if !ascii.is_digit(src[i]) {
+                if bytes.find("abcdefABCDEF", src[i]) < 0 { break }
+            }
+            i = i + 1
+        }
+        if i == first { return INVALID }
+    } else {
+        while i < src.len {
+            if !ascii.is_digit(src[i]) { break }
+            i = i + 1
+        }
+    }
+    if i < src.len {
+        if starts_name(src[i]) { return INVALID }
+    }
+    return i
+}
+
+fn text_end(src: &[u8], start: i32, error: &mut i32) -> i32 {
+    var i = start + 1
+    while i < src.len {
+        let b = src[i]
+        if b == 34 { return i + 1 } // closing quote
+        if b == ascii.LF { break }
+        if b == 13 { break }
+        if b == 92 {
+            // An invalid escape points at the backslash.
+            i = i + 1
+            if i == src.len {
+                *error = i - 1
+                return INVALID
+            }
+            if bytes.find("\\\"ntr0", src[i]) < 0 {
+                *error = i - 1
+                return INVALID
+            }
+        }
+        i = i + 1
+    }
+    *error = start
+    return INVALID
+}
+
+fn symbol_end(src: &[u8], start: i32) -> i32 {
+    let first = src[start]
+    if bytes.find("!=<>+-*/%(){}:,.;[]&|^~", first) < 0 { return INVALID }
+    let i = start + 1
+    if i == src.len { return i }
+    let second = src[i]
+    if second == first {
+        if bytes.find("<>.", first) >= 0 { return i + 1 }
+    }
+    if second == 61 {
+        if bytes.find("!=<>", first) >= 0 { return i + 1 }
+    }
+    if bytes.equal(&src[start..i + 1], "->") { return i + 1 }
+    return i
+}
+
+// Return the number of tokens, FULL, or INVALID with a byte offset in error.
+pub fn tokenize(src: &[u8], tokens: &mut [Token], error: &mut i32) -> i32 {
+    var count = 0
+    var i = 0
+    while i < src.len {
+        let b = src[i]
+        let start = i
+        i = i + 1
+        // Rakit excludes vertical tab from its whitespace.
+        if ascii.is_space(b) {
+            if b != 11 { continue }
+        }
+        if b == 47 {
+            if i < src.len {
+                if src[i] == 47 {
+                    while i < src.len {
+                        if src[i] == ascii.LF { break }
+                        i = i + 1
+                    }
+                    continue
+                }
+            }
+        }
+
+        var kind = SYMBOL
+        if starts_name(b) {
+            while i < src.len {
+                if !starts_name(src[i]) {
+                    if !ascii.is_digit(src[i]) { break }
+                }
+                i = i + 1
+            }
+            kind = word_kind(&src[start..i])
+        } else {
+            if ascii.is_digit(b) {
+                i = number_end(src, start)
+                kind = INTEGER
+            } else {
+                if b == 34 {
+                    i = text_end(src, start, error)
+                    if i == INVALID { return INVALID }
+                    kind = TEXT
+                } else {
+                    i = symbol_end(src, start)
+                }
+            }
+        }
+        if i == INVALID {
+            *error = start
+            return INVALID
+        }
+        if count == tokens.len { return FULL }
+        tokens[count] = Token { start: start, end: i, kind: kind }
+        count = count + 1
+    }
+    return count
+}

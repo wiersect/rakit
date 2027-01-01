@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.7** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.8** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -41,8 +41,9 @@ field       = name, ":", scalar ;
 function    = "fn", name, "(", [ parameters ], ")", "->", type, block ;
 parameters  = parameter, { ",", parameter }, [ "," ] ;
 parameter   = name, ":", type ;
-type        = [ "&", [ "mut" ] ], ( scalar | qualified | "[", scalar, ";", decimal, "]" )
-            | "&", [ "mut" ], "[", scalar, "]" ;
+type        = [ "&", [ "mut" ] ], ( element | "[", element, ";", decimal, "]" )
+            | "&", [ "mut" ], "[", element, "]" ;
+element     = scalar | qualified ;
 scalar      = integer | "bool" ;
 integer     = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" ;
 block       = "{", { statement }, "}" ;
@@ -53,7 +54,7 @@ simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
             | "return", expression | "break" | "continue" ;
 invocation  = call | output, ".", "println", "(", expression, ")" ;
 output      = "io" | name ;
-target      = name | "*", name | name, "[", expression, "]" | name, ".", name ;
+target      = "*", name | name, [ "[", expression, "]" ], [ ".", name ] ;
 call        = qualified, "(", [ arguments ], ")" ;
 expression  = comparison, { ( "==" | "!=" ), comparison } ;
 comparison  = bit_or, { ( "<" | "<=" | ">" | ">=" ), bit_or } ;
@@ -102,9 +103,10 @@ loads each module path once across the program and rejects import cycles.
 Declarations are private by default. Use `pub fn`, `pub const`, `pub struct`
 or `pub packed struct` to export a declaration. All fields of a public
 struct are visible. Public function signatures cannot expose private
-structs. For example, `data.Header` can appear in a type,
-literal or layout query. Imports are local to the importing module and
-cannot be re-exported.
+structs, including the element types of arrays and slices. For example,
+`data.Header` can appear in a type such as `&[data.Header]`, a literal or
+a layout query. Imports are local to the importing module and cannot be
+re-exported.
 
 The compiler embeds [`std.math`](../std/math.rakit),
 [`std.ascii`](../std/ascii.rakit), [`std.bits`](../std/bits.rakit) and
@@ -255,17 +257,20 @@ Casts follow prefix operators and group left to right. In
 
 ### Arrays and indexing
 
-A fixed array `[T; N]` owns `N` contiguous scalar elements with a stride
-equal to the byte size of `T`. The length in a type is a decimal integer
-from 1 through 65,536. An array literal such as `[3, 7, 9]` may initialize
-a binding. Elements evaluate left to right and must share one scalar type.
-An annotation fixes the length and type. Otherwise the checker uses the
-first typed element as context and defaults untyped integers to `i32`.
+A fixed array `[T; N]` owns `N` contiguous elements of one scalar or struct
+type. Elements cannot be references or nested arrays. The length in a
+type is a decimal integer from 1 through 65,536. An array literal such
+as `[3, 7, 9]` or `[Point { x: 1 }, Point { x: 2 }]` initializes a binding.
+Elements evaluate left to right. An annotation fixes the length and type.
+Otherwise the checker uses the first typed element as context and defaults
+untyped integers to `i32`.
 
 The repeat initializer `[expr; N]` evaluates `expr` once, then copies its
-scalar result into each of `N` distinct elements. The repeat count must
-be a decimal literal from 1 through 65,536. For example,
-`var buffer: [u8; 4096] = [0; 4096]` creates a zeroed byte array.
+result into `N` independent elements. The repeat count must be a decimal
+literal from 1 through 65,536. For example,
+`var buffer: [u8; 4096] = [0; 4096]` creates a zeroed byte array. A named
+struct moves into either form of initializer. After
+`let points = [origin; 3]`, `origin` is no longer usable.
 
 For a named array or array reference, `values.len` is an `i32` constant.
 An index must have type `i32` or `u32`. The compiler rejects a literal
@@ -273,11 +278,47 @@ index outside `0` through `N - 1`, including a negative literal. Other
 indices undergo a runtime check before reading, writing or borrowing.
 For `values[i] = expr`, the target index is checked before `expr` executes.
 
+### Arrays of structs
+
+Read a scalar field directly with `items[i].tag` or borrow the element
+with `&items[i]`. An indexed struct cannot move out of its array or slice,
+so `let item = items[i]` is invalid. With writable access, use
+`items[i].tag = value`, `&mut items[i].tag` or `&mut items[i]`. A whole
+element can be replaced with a struct literal or a moved named struct of
+the same type. Distinct struct declarations define different types even
+when their layouts match.
+
+```rakit
+packed struct Entry { tag: u8, count: u32 }
+
+fn update(items: &mut [Entry]) -> i32 {
+    items[0].count = items[0].count + 1
+    return 0
+}
+
+fn main() -> i32 {
+    let seed = Entry { tag: 1, count: 10 }
+    var entries: [Entry; 3] = [seed; 3]
+    update(&mut entries[1..])
+    let replacement = Entry { tag: 2, count: 20 }
+    entries[2] = replacement
+    io.println(entries[0].count)
+    io.println(entries[1].count)
+    io.println(entries[2].count)
+    return 0
+}
+```
+
+The program prints `10`, `11` and `20` on separate lines. The slice starts
+at the second element, so `items[0]` refers to `entries[1]`. Each entry
+occupies five bytes, including its one-byte tag.
+
 ### Slices and ranges
 
-A slice borrows contiguous scalar elements without copying them. A shared
-slice has type `&[T]` and an exclusive slice has type `&mut [T]`. Both
-carry an address and a runtime `i32` element count. Bare `[T]` is invalid.
+A slice borrows contiguous scalar or struct elements without copying
+them. A shared slice has type `&[T]` and an exclusive slice has type
+`&mut [T]`. Both carry an address and a runtime `i32` element count.
+Bare `[T]` is invalid.
 
 Borrow a range of a named array, array reference or slice. Text literals
 and `env.arg(i)` also allow direct range borrows. Use `&a[lo..hi]`
@@ -294,7 +335,7 @@ The compiler rejects negative literal endpoints, reversed literal bounds
 and literal endpoints beyond a known fixed length. Runtime checks enforce
 the remaining bounds when creating the slice, even if it is never read.
 
-For `let view = &a[2..5]`, `view.len` is 3 and `view[0]` reads `a[2]`.
+For `let view = &a[2..5]`, `view.len` is 3 and `view[0]` refers to `a[2]`.
 Indices and further ranges are relative to the current slice. An invalid
 dynamic index or range exits with status 103.
 
@@ -307,9 +348,9 @@ slice to the specified value and returns the number written.
 
 A struct has at least one uniquely named scalar field. The field name
 `len` is reserved for arrays and slices. A literal must initialize every
-field exactly once. Initializers evaluate in written order. Storage follows declaration
-order. A named struct or struct reference supports direct field access
-such as `header.tag`.
+field exactly once. Initializers evaluate in written order. Storage follows
+declaration order. A named struct, struct reference or indexed struct
+supports direct field access such as `header.tag` or `headers[i].tag`.
 
 Each ordinary field starts at the next offset aligned to its scalar
 size. The struct alignment equals the largest field alignment. The total
@@ -318,6 +359,11 @@ alignment. A `packed struct` uses alignment 1 with no padding. Its fields
 may have unaligned addresses. The Linux x86-64 backend permits direct
 loads, stores and borrows of these fields. Packing preserves the target's
 little-endian byte order.
+
+Array and slice indexing uses the full element size as the byte stride.
+For a struct `T`, element `i` starts `i * size_of(T)` bytes from the base,
+including any padding in preceding elements. The stride may be any valid
+struct size, including odd sizes for packed structs.
 
 ```rakit
 struct Header { tag: u8, count: u32 }
@@ -343,11 +389,12 @@ argument must name a declared struct for the parser to recognize a query.
 ### Ownership and borrowing
 
 Initializing a new binding from a named array or struct transfers its
-storage without copying. The old name becomes unusable. A move on any
-branch that reaches a join invalidates the old name after the join.
+storage without copying. Moving a whole array transfers all of its
+elements. The old name becomes unusable. A move on any branch that reaches
+a join invalidates the old name after the join.
 An outer binding cannot move inside a loop. Mutate individual elements
-or fields through a `var` or an exclusive reference. Whole-array and
-whole-struct reassignment are unsupported.
+or fields through a `var` or an exclusive reference. A named array or
+struct cannot be reassigned as a whole.
 
 ```rakit
 fn main() -> i32 {
@@ -373,7 +420,8 @@ This program prints `9`. Reading `input` after the move or accessing
   through an exclusive one.
   Index array references and access struct fields directly.
 - Borrowing one element or field covers the entire array or struct.
-  Two exclusive borrows conflict even when they refer to distinct fields.
+  For example, `&mut entries[0].tag` blocks direct access to
+  `entries[1].count` even though the index and field differ.
 - A range borrow also covers the whole source. Two disjoint ranges cannot
   be borrowed exclusively at once. A child slice borrowed exclusively
   from a writable slice blocks access through its parent for the child's
@@ -491,9 +539,10 @@ request mode `0600` (owner read and write) before the process umask applies.
 
 The compiler embeds the [Rakit implementations](../std/fs.rakit) of
 `fs.write_all` and `fs.copy`. The caller must use distinct source and
-destination files for `fs.copy` and close each descriptor it opens. This example takes a source path and
-a new destination path. It schedules each close immediately after checking
-the descriptor, so the source also closes if creating the destination fails.
+destination files for `fs.copy` and close each descriptor it opens. This
+example takes a source path and a new destination path. It schedules each
+close immediately after checking the descriptor, so the source also closes
+if creating the destination fails.
 
 ```rakit
 import std.env
@@ -575,13 +624,15 @@ Import chains may contain up to 64 modules including the entry module.
 Expression nesting is limited to 64 levels, including grouped expressions,
 calls, operators and leaves. Blocks, branches and loops share a separate
 64-level limit per function. Each struct and each function's local storage
-area must fit within 1 MiB. The local limit includes temporary slots and
-padding. Recursion can exhaust the process stack. There is no bound on
-total stack use and no stable external calling convention.
+area must fit within 1 MiB. The local limit includes temporary slots,
+padding and all fixed array storage. An array of `N` structs of type `T`
+requires `N * size_of(T)` bytes. Recursion can exhaust the process stack.
+There is no bound on total stack use and no stable external calling
+convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.7.
+**Draft only.** These features remain outside compiler 0.0.8.
 
 Dynamic allocation would require an explicit allocator, a fallible result and
 destruction rules for every path out of a scope.

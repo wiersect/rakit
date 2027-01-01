@@ -33,3 +33,5 @@
 /examples/append
 /copy
 /append
+/examples/lexer/main
+/tokens

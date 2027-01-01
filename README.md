@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.7** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.8** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,9 +46,71 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.7
+## What's new in 0.0.8
 
-Rakit can create files, append data and copy binary streams. The new
+Rakit can store structs in fixed arrays and lend a range of them to a
+function. The [lexer written in Rakit](examples/lexer/main.rakit) uses
+this feature to record the kind and byte range of each token. Compile
+it and give it a line of source code.
+
+```sh
+./bin/rakitc examples/lexer/main.rakit -o tokens
+printf 'let n = 0x2a\n' | ./tokens
+```
+
+```text
+0..3 keyword let
+4..5 name n
+6..7 symbol =
+8..12 integer 0x2a
+```
+
+Ranges count bytes from zero and exclude the end. The lexer preserves the
+original spelling, including quotes and escapes. It skips comments and
+whitespace. It accepts one UTF-8 source file on standard input, up to
+65,536 bytes and 8,192 tokens. It checks the entire input before printing.
+
+The bootstrap compiler still uses its Rust lexer. Compare both lexers
+on the [Rakit scanner's own source](examples/lexer/scan.rakit).
+If the listings match, `diff` prints nothing and exits with status 0.
+
+```sh
+demo=$(mktemp -d)
+./bin/rakitc --emit tokens examples/lexer/scan.rakit -o "$demo/rust.txt"
+./tokens < examples/lexer/scan.rakit > "$demo/rakit.txt"
+diff -u "$demo/rust.txt" "$demo/rakit.txt"
+```
+
+### Update a record through a slice
+
+This program prints `42`. The slice starts at the second record, so
+`items[0]` in `increment` updates `counts[1]` in `main`.
+
+```rakit
+struct Count { code: u8, total: i32 }
+
+fn increment(items: &mut [Count]) -> i32 {
+    items[0].total = items[0].total + 1
+    return items[0].total
+}
+
+fn main() -> i32 {
+    var counts = [Count { code: 0, total: 0 }; 3]
+    counts[1] = Count { code: 7, total: 41 }
+    io.println(increment(&mut counts[1..]))
+    return 0
+}
+```
+
+Each element occupies `size_of(Count)` bytes. A repeated initializer
+runs once and creates independent records. Read fields directly, borrow
+a record with `&counts[i]` or replace it with a new value. See
+[arrays of structs](docs/language-v0.1.md#arrays-of-structs) for the
+rules on moves, packed layout and mutation.
+
+## Write and copy files
+
+Rakit can create files, append data and copy binary streams. The
 `defer` statement schedules a call for the end of a block, so a function
 can release resources even when it returns early.
 
@@ -446,6 +508,7 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [lexer/main.rakit](examples/lexer/main.rakit) | Scan UTF-8 input and list tokens with byte ranges | 0 on success, 1 for invalid source, 2 for capacity limits |
 | [copy.rakit](examples/copy.rakit) | Copy a file into a new destination with a 16 KiB buffer | 0 on success, 1 on I/O failure, 2 for invalid arguments |
 | [append.rakit](examples/append.rakit) | Append a line to a log file | 0 on success, 1 on I/O failure, 2 for invalid arguments |
 | [cat.rakit](examples/cat.rakit) | Concatenate files and standard input in argument order | 0 on success, 1 on input failure |
@@ -472,6 +535,7 @@ rakitc [OPTIONS] <FILE.rakit>
 | Option | Behavior |
 | --- | --- |
 | `--check` | Validate types, control flow, moves and borrows without writing a file |
+| `--emit tokens` | List byte ranges, kinds and spelling for the entry file without parsing or loading imports |
 | `--emit layout` | Print struct sizes, alignment and byte offsets in declaration order |
 | `--emit ir` | Print the typed intermediate representation |
 | `--emit asm` | Print NASM assembly |
@@ -513,8 +577,8 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.7 supports multi-file programs with integer and boolean values,
-compile-time constants, mutable locals, fixed arrays, structs, scoped
+Version 0.0.8 supports multi-file programs with integer and boolean values,
+compile-time constants, mutable locals, fixed arrays of scalars or structs, scoped
 references, borrowed slices, functions, recursion, branches, loops,
 deferred calls, command-line arguments, standard streams and file I/O.
 Generated programs use Linux system calls and require no C runtime or

@@ -1,7 +1,7 @@
 //! Bind an imported name to its defining module. The checker sees one
 //! program with distinct names even when two modules have identical helpers.
 use super::{Exports, Result};
-use crate::ast::{Expr, ExprKind, Module, Name, Stmt, StmtKind};
+use crate::ast::{Element, Expr, ExprKind, Module, Name, Stmt, StmtKind};
 use crate::diagnostic::{Diagnostic, Span};
 use std::collections::{HashMap, HashSet};
 
@@ -43,7 +43,12 @@ pub(super) fn qualify(
         if function.public {
             exports.functions.insert(function.name.text.clone());
             for (param, ty) in &function.params {
-                if let Some(id) = ty.struct_id() {
+                // A sequence in a public signature exposes its element type.
+                let id = match ty.element() {
+                    Some(Element::Struct(id)) => Some(id),
+                    _ => ty.struct_id(),
+                };
+                if let Some(id) = id {
                     if id >= offset && !module.structs[id - offset].public {
                         return Err(Diagnostic::new(
                             param.span,

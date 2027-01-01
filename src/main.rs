@@ -12,7 +12,7 @@ Usage: rakitc [OPTIONS] <FILE.rakit>
 By default, build a Linux x86-64 executable beside the source file.
 
   --check             Check the program without writing output
-  --emit MODE         Output layout, ir, asm, or exe (default)
+  --emit MODE         Output tokens, layout, ir, asm, or exe (default)
   -o PATH             Set the output path (text defaults to standard output)
   -h, --help          Print this help
   -V, --version       Print the compiler version";
@@ -20,6 +20,7 @@ By default, build a Linux x86-64 executable beside the source file.
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
     Check,
+    Tokens,
     Layout,
     Ir,
     Asm,
@@ -62,11 +63,16 @@ fn run() -> Result<(), String> {
                     Mode::Check
                 } else {
                     match args.next().as_deref().and_then(OsStr::to_str) {
+                        Some("tokens") => Mode::Tokens,
                         Some("layout") => Mode::Layout,
                         Some("ir") => Mode::Ir,
                         Some("asm") => Mode::Asm,
                         Some("exe") => Mode::Exe,
-                        _ => return Err("error: --emit expects layout, ir, asm, or exe".into()),
+                        _ => {
+                            return Err(
+                                "error: --emit expects tokens, layout, ir, asm, or exe".into()
+                            )
+                        }
                     }
                 });
             }
@@ -97,12 +103,20 @@ fn run() -> Result<(), String> {
     if mode == Mode::Check && output.is_some() {
         return Err("error: --check does not accept an output path".into());
     }
-    let program = rakitc::compile_file(&input)?;
     let contents = match mode {
-        Mode::Check => return Ok(()),
-        Mode::Ir => program.ir(),
-        Mode::Layout => program.layout(),
-        Mode::Asm | Mode::Exe => program.assembly(),
+        Mode::Tokens => {
+            let source = fs::read_to_string(&input)
+                .map_err(|e| format!("error: cannot read '{}': {e}", input.display()))?;
+            rakitc::token_listing(&source)
+                .map_err(|error| error.render(&input.to_string_lossy(), &source))?
+        }
+        Mode::Check => {
+            rakitc::compile_file(&input)?;
+            return Ok(());
+        }
+        Mode::Ir => rakitc::compile_file(&input)?.ir(),
+        Mode::Layout => rakitc::compile_file(&input)?.layout(),
+        Mode::Asm | Mode::Exe => rakitc::compile_file(&input)?.assembly(),
     };
     let implicit = mode == Mode::Exe && output.is_none();
     if implicit {

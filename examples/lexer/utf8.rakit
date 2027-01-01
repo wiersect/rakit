@@ -1,0 +1,34 @@
+// A Rakit source file must be valid UTF-8, including comments and text.
+pub fn valid(src: &[u8]) -> bool {
+    var i = 0
+    while i < src.len {
+        let first = src[i]
+        i = i + 1
+        if first < 0x80 { continue }
+        if first < 0xC2 { return false }
+        if first > 0xF4 { return false }
+
+        var remaining = 1
+        if first >= 0xE0 { remaining = 2 }
+        if first >= 0xF0 { remaining = 3 }
+        if src.len - i < remaining { return false }
+
+        // Limit the second byte to exclude overlong encodings, UTF-16
+        // surrogates and code points above U+10FFFF.
+        var low: u8 = 0x80
+        var high: u8 = 0xBF
+        if first == 0xE0 { low = 0xA0 }
+        if first == 0xED { high = 0x9F }
+        if first == 0xF0 { low = 0x90 }
+        if first == 0xF4 { high = 0x8F }
+        while remaining > 0 {
+            if src[i] < low { return false }
+            if src[i] > high { return false }
+            low = 0x80
+            high = 0xBF
+            i = i + 1
+            remaining = remaining - 1
+        }
+    }
+    return true
+}

@@ -13,6 +13,28 @@ pub enum Scalar {
     Bool,
 }
 
+/// Sequence elements own their storage and never contain references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Element {
+    Scalar(Scalar),
+    Struct(usize),
+}
+
+impl From<Scalar> for Element {
+    fn from(value: Scalar) -> Self {
+        Self::Scalar(value)
+    }
+}
+
+impl From<Element> for Type {
+    fn from(value: Element) -> Self {
+        match value {
+            Element::Scalar(s) => s.into(),
+            Element::Struct(id) => Type::Struct(id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
     I8,
@@ -24,10 +46,10 @@ pub enum Type {
     I64,
     U64,
     Bool,
-    Array(Scalar, usize),
+    Array(Element, usize),
     Ref(Scalar, bool),
-    ArrayRef(Scalar, usize, bool),
-    Slice(Scalar, bool),
+    ArrayRef(Element, usize, bool),
+    Slice(Element, bool),
     Struct(usize),
     StructRef(usize, bool),
 }
@@ -66,8 +88,10 @@ impl Scalar {
 impl Type {
     pub fn bytes(self) -> usize {
         match self {
-            Self::Array(element, n) => element.bytes().saturating_mul(n),
-            Self::Struct(_) => unreachable!("struct size requires a layout"),
+            Self::Array(Element::Scalar(element), n) => element.bytes().saturating_mul(n),
+            Self::Struct(_) | Self::Array(Element::Struct(_), _) => {
+                unreachable!("struct size requires a layout")
+            }
             Self::Slice(..) => 16,
             _ if self.is_ref() => 8,
             _ => self.scalar().unwrap().bytes(),
@@ -118,7 +142,7 @@ impl Type {
         }
     }
 
-    pub fn element(self) -> Option<Scalar> {
+    pub fn element(self) -> Option<Element> {
         match self {
             Self::Array(s, _) | Self::ArrayRef(s, _, _) | Self::Slice(s, _) => Some(s),
             _ => None,

@@ -1,6 +1,6 @@
 //! Type and bounds checks shared by fixed arrays and borrowed slices.
 use super::{Checker, Result};
-use crate::ast::{Expr, ExprKind, Scalar, Type, Unary};
+use crate::ast::{Element, Expr, ExprKind, Type, Unary};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Inst, Slot};
 
@@ -15,14 +15,14 @@ fn literal(expr: &Expr) -> Option<i128> {
     }
 }
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
     fn array_element(
         &self,
         items: &[Expr],
         n: usize,
         annotation: Option<Type>,
         span: Span,
-    ) -> Result<Scalar> {
+    ) -> Result<Element> {
         if let Some(Type::Array(s, len)) = annotation {
             if len != n {
                 return Err(Diagnostic::new(
@@ -32,41 +32,53 @@ impl Checker<'_> {
             }
             return Ok(s);
         }
-        items
+        let inferred = items
             .iter()
             .find_map(|item| self.hint(item))
-            .unwrap_or(Type::I32)
-            .scalar()
-            .ok_or_else(|| Diagnostic::new(span, "array elements must be scalars"))
+            .unwrap_or(Type::I32);
+        match inferred {
+            Type::Struct(id) => Ok(Element::Struct(id)),
+            ty => ty
+                .scalar()
+                .map(Element::Scalar)
+                .ok_or_else(|| Diagnostic::new(span, "array elements must be scalars or structs")),
+        }
+    }
+
+    fn element_value(&mut self, item: &'a Expr, element: Element) -> Result<Slot> {
+        match element {
+            Element::Scalar(s) => self.expr(item, Some(s.into())),
+            Element::Struct(id) => self.struct_value(item, id),
+        }
     }
 
     pub(super) fn array(
         &mut self,
-        elements: &[Expr],
+        elements: &'a [Expr],
         annotation: Option<Type>,
         span: Span,
     ) -> Result<Slot> {
-        let scalar = self.array_element(elements, elements.len(), annotation, span)?;
+        let element = self.array_element(elements, elements.len(), annotation, span)?;
         let mut values = Vec::with_capacity(elements.len());
         for item in elements {
-            values.push(self.expr(item, Some(scalar.into()))?);
+            values.push(self.element_value(item, element)?);
         }
-        let dst = self.slot(Type::Array(scalar, elements.len()));
+        let dst = self.slot(Type::Array(element, elements.len()));
         self.ir.body.push(Inst::InitArray(dst, values));
         Ok(dst)
     }
 
     pub(super) fn repeat(
         &mut self,
-        item: &Expr,
+        item: &'a Expr,
         n: usize,
         annotation: Option<Type>,
         span: Span,
     ) -> Result<Slot> {
-        let scalar = self.array_element(std::slice::from_ref(item), n, annotation, span)?;
+        let element = self.array_element(std::slice::from_ref(item), n, annotation, span)?;
         // Evaluate once even when the initializer has side effects.
-        let value = self.expr(item, Some(scalar.into()))?;
-        let dst = self.slot(Type::Array(scalar, n));
+        let value = self.element_value(item, element)?;
+        let dst = self.slot(Type::Array(element, n));
         self.ir.body.push(Inst::Repeat(dst, value));
         Ok(dst)
     }
@@ -95,7 +107,7 @@ impl Checker<'_> {
         Ok((binding.slot, binding.mutable))
     }
 
-    fn sequence(&mut self, base: &Expr, write: bool) -> Result<(Slot, Scalar)> {
+    fn sequence(&mut self, base: &Expr, write: bool) -> Result<(Slot, Element)> {
         let (slot, mutable) = self.sequence_base(base)?;
         let (element, writable) = match self.ir.slots[slot] {
             Type::Array(s, _) => (s, mutable),
@@ -158,7 +170,10 @@ impl Checker<'_> {
     ) -> Result<(Slot, Slot)> {
         let (slot, element) = self.sequence(base, write)?;
         let i = self.subscript(index, self.ir.slots[slot].len(), false)?;
-        let ptr = self.slot(Type::Ref(element, write));
+        let ptr = self.slot(match element {
+            Element::Scalar(s) => Type::Ref(s, write),
+            Element::Struct(id) => Type::StructRef(id, write),
+        });
         self.ir.body.push(Inst::IndexAddr(ptr, slot, i));
         Ok((ptr, slot))
     }

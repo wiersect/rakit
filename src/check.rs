@@ -1,5 +1,5 @@
 //! Resolve names, check types and control flow, and lower into typed slots.
-use crate::ast::{self, Binary, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
+use crate::ast::{self, Binary, Element, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
 use crate::builtins::{self, BYTES};
 use crate::constants::Value;
 use crate::diagnostic::{Diagnostic, Span};
@@ -422,6 +422,9 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Index(base, index) => {
                 let (ptr, _) = self.index_address(base, index, false)?;
+                if matches!(self.ir.slots[ptr], Type::StructRef(..)) {
+                    return Err(Diagnostic::new(span, "cannot move a struct out of an array or slice, borrow the element or read a field"));
+                }
                 self.load(ptr)
             }
             ExprKind::Len(base) => {
@@ -512,6 +515,17 @@ impl<'a> Checker<'a> {
 
     fn type_name(&self, ty: Type) -> String {
         match ty {
+            Type::Array(Element::Struct(id), n) => format!("[{}; {n}]", self.layouts[id].name),
+            Type::ArrayRef(Element::Struct(id), n, mutable) => format!(
+                "&{}[{}; {n}]",
+                if mutable { "mut " } else { "" },
+                self.layouts[id].name
+            ),
+            Type::Slice(Element::Struct(id), mutable) => format!(
+                "&{}[{}]",
+                if mutable { "mut " } else { "" },
+                self.layouts[id].name
+            ),
             Type::Struct(id) => self.layouts[id].name.clone(),
             Type::StructRef(id, mutable) => format!(
                 "&{}{}",
