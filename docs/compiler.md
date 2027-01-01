@@ -1,24 +1,60 @@
-# Inside rakitc 0.0.3
+# Inside rakitc 0.0.4
 
-The bootstrap compiler builds a single Rakit source file for Linux x86-64.
-The Rust library exposes `compile(&str)`, which returns a checked `Program`
-or one `Diagnostic`. A checked program exposes `layout()`, `ir()` and
-`assembly()`. The command-line driver selects the output and runs external
-tools only for native builds.
+The Rust bootstrap compiler builds a Rakit entry file and its imports into
+one Linux x86-64 program. The [library](../src/lib.rs) has two entry points.
+
+| Entry point | Imports | Result |
+| --- | --- | --- |
+| `compile(&str)` | Embedded standard modules | A checked `Program` or a `Diagnostic` |
+| `compile_file(path)` | Standard and local modules | A checked `Program` or an error string identifying the source file |
+
+A checked program exposes `layout()`, `ir()` and `assembly()`. The driver
+uses `compile_file` and invokes external tools only for native builds.
 
 ## Compilation path
 
 | Stage | Source | Responsibility |
 | --- | --- | --- |
+| Module loading | [modules.rs](../src/modules.rs) | Read UTF-8 sources, track their byte ranges and visit dependencies |
 | Tokenization | [lexer.rs](../src/lexer.rs) | Recognize tokens and preserve byte ranges in UTF-8 input |
 | Parsing | [parser.rs](../src/parser.rs), [ast.rs](../src/ast.rs) | Build a syntax tree with source spans and operator precedence |
+| Name resolution | [modules/resolve.rs](../src/modules/resolve.rs) | Check visibility and qualify names across modules |
 | Struct layout | [layout.rs](../src/layout.rs) | Compute field offsets, size and alignment in bytes |
+| Constant evaluation | [constants.rs](../src/constants.rs) | Resolve dependencies and evaluate typed scalar constants |
 | Semantic analysis | [check.rs](../src/check.rs) | Resolve signatures and bindings, check types and control flow, and lower expressions |
 | Storage and borrowing | [check/storage.rs](../src/check/storage.rs) | Check moves, borrows and writes, and lower array, struct and reference operations |
 | Typed IR | [ir.rs](../src/ir.rs) | Represent values and addresses as numbered slots and control flow as branches and labels |
 | Code generation | [backend.rs](../src/backend.rs), [arithmetic.rs](../src/backend/arithmetic.rs) | Lay out stack frames and emit NASM instructions, calls and runtime checks |
 | Output | [main.rs](../src/main.rs) | Write text or invoke NASM and GNU ld, then install the result |
 | Error reporting | [diagnostic.rs](../src/diagnostic.rs) | Show the filename, one-based location, source line and caret range |
+
+## Loading and resolving imports
+
+The [telemetry entry file](../examples/telemetry/main.rakit) begins with
+`import sensors.scale as adc`. The loader resolves that path to
+[sensors/scale.rakit](../examples/telemetry/sensors/scale.rakit) relative
+to the entry file's directory. Nested imports use the same root.
+The loader checks the resolved file path, rejects paths outside
+that root and reports import cycles. It caches each dotted module path
+and limits the active import chain to 64 modules including the entry.
+Every source gets its own range of byte offsets. The file API maps
+diagnostic spans back to the corresponding source before rendering them.
+
+The compiler embeds the Rakit sources for [std.math](../std/math.rakit),
+[std.ascii](../std/ascii.rakit) and [std.bits](../std/bits.rakit). Editing
+these files requires rebuilding the compiler. The `std.io` import exposes
+the built-in print operation. Existing `io.println` calls also work
+without an import.
+
+The loader processes dependencies before their importers. Each module
+exports its `pub` functions, structs and constants. An alias is local to the
+importing file. For example, after `import std.math as m`, a call to
+`m.min` resolves to `std.math.min`. Its assembly symbol is
+`rakit_fn_std.math.min`. The backend assigns a short numeric symbol to
+qualified names longer than 240 bytes. All loaded functions share one
+assembly file, including unused functions.
+
+## Checking the program
 
 The parser collects struct names in declaration order before parsing the
 module. Functions can use a type declared later in the file. The parser
@@ -33,10 +69,58 @@ paths. A `return`, `break` or `continue` ends the current path. The checker
 rejects unreachable statements and treats a `while` body as potentially
 skipped.
 
+### Compile-time constants and runtime casts
+
+The compiler computes struct layouts first so constants can use
+`size_of`, `align_of` and `offset_of`. It evaluates every constant,
+including unused declarations. Forward references are allowed. The
+evaluator rejects cycles, dependency chains deeper than 128 constants
+and function calls in initializers. It caches each value with its type
+and bit pattern. A use in a function becomes a `const` instruction.
+
+Inspect the telemetry program to see where each cast happens.
+
+```sh
+./bin/rakitc --emit ir examples/telemetry/main.rakit
+```
+
+In the entry file, `const MIDPOINT: u16 = ((adc.MAX_CODE + 1) / 2) as u16`
+uses the imported constant `MAX_CODE` with value 1023. The evaluator
+computes 512 and checks that it fits in `u16`. In `main`, the resulting
+instruction is `%1: u16 = const 512`.
+
+In `millivolts`, the input comes from a field. The first six instructions
+read it, convert it to `i32` and call the imported clamp function.
+
+```text
+fn sensors.scale.millivolts(%0: &struct#0) -> u16 {
+  %1: &u16 = field_addr %0 + 2
+  %2: u16 = load %1
+  %3: i32 = cast_checked %2
+  %4: i32 = const 0
+  %5: i32 = const 1023
+  %6: i32 = call std.math.clamp(%3, %4, %5)
+```
+
+The `as` operator preserves the integer's mathematical value. A constant
+such as `const LIMIT: u8 = 256 as u8` fails to compile. Evaluating the
+same cast in a function exits with status 106. Casts accept only integer
+types. The operand is evaluated once, with its own type. An untyped
+literal defaults to `i32` before the cast.
+
+The backend extends the source into `rax` according to its signedness.
+For a signed-to-signed narrowing cast, it sign-extends the low destination
+bits and compares the result with the original. Other narrowing casts
+use an unsigned comparison against the destination maximum, which also
+rejects negative inputs. For equal-width conversions between signed and
+unsigned types, the top bit must be clear. Widening a signed value to an
+unsigned type requires a nonnegative input. In the example, every `u16`
+fits in `i32`, so zero extension suffices.
+
 ## Inspect a struct layout
 
-Run these commands from the project root. Both check the entire source
-file and print text without invoking NASM or the linker.
+Run these commands from the project root. Both check the complete
+program and print text without invoking NASM or the linker.
 
 ```sh
 ./bin/rakitc --emit layout examples/layout.rakit
@@ -250,6 +334,7 @@ call, retries an interrupted write and handles partial writes.
 | 103 | Array index outside the valid range |
 | 104 | Output failed or the write made no progress |
 | 105 | Shift count below zero or at least the operand width in bits |
+| 106 | Integer cast would change the mathematical value |
 
 A normal return from `main` can produce the same status. The operating
 system can also terminate the program with a signal, for example when the
@@ -288,9 +373,14 @@ limit excludes the return address and saved frame pointer. Deep recursion
 can still exhaust the process stack. The backend marks the stack
 non-executable.
 
-This layout favors readable output. Register allocation, stack-slot reuse,
-inlining and redundant check elimination are open optimization work.
-There is no stable public foreign-function interface.
+## Current limitations
+
+The backend targets Linux x86-64 and uses an internal calling convention.
+There is no stable public foreign-function interface. Each build checks
+the entire import graph. The compiler emits one assembly file and has
+no separate compilation or incremental object cache. Register allocation,
+stack-slot reuse, inlining and redundant check elimination remain open
+optimization work.
 
 ## Rebuild an executable manually
 
@@ -330,14 +420,17 @@ reducing the outcome to a small exit code.
 | --- | --- |
 | Parser and backend unit tests | Precedence, source boundaries, nesting, symbol names and stack layout |
 | [Semantic checks](../tests/check.rs) | Entry points, visibility, branch coverage, type inference and rejected programs |
+| [Constant tests](../tests/constants.rs) | Dependency order, cycles, width limits and compile-time failures |
+| [Cast tests](../tests/casts.rs) | All 64 integer type pairs, boundary values, traps and single evaluation |
 | [Command-line tests](../tests/cli.rs) | Text output without external tools, source preservation, errors and temporary files |
 | [Native tests](../tests/native.rs) | ELF execution, integer widths, shifts, struct layout, recursion, loops, mixed arguments, borrowing, traps and exact output |
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.3 supports
-   fixed-width integers, loops, arrays, structs and scoped borrows. Keep
-   accepted and rejected programs as a common test suite for future compilers.
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.4 adds
+   modules, scalar constants and checked integer casts. The standard math,
+   ASCII and bit helpers are written in Rakit. Keep accepted and rejected
+   programs as a common test suite for future compilers.
 2. **Stage 1, planned.** Extend Rakit with facilities for representing
    syntax trees, reading source files and writing output. Write a second
    compiler in Rakit. Build it with Stage 0 and run the same tests with

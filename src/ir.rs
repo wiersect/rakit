@@ -18,6 +18,7 @@ pub enum Inst {
     InitStruct(Slot, Vec<(usize, Slot)>),
     FieldAddr(Slot, Slot, usize),
     Copy(Slot, Slot),
+    Cast(Slot, Slot),
     InitArray(Slot, Vec<Slot>),
     Address(Slot, Slot),
     IndexAddr(Slot, Slot, Slot),
@@ -73,6 +74,9 @@ impl std::fmt::Display for Function {
                         write!(f, "+{offset}: %{value}")?;
                     }
                     writeln!(f, "}}")?;
+                }
+                Cast(dst, src) => {
+                    writeln!(f, "  %{dst}: {} = cast_checked %{src}", self.slots[*dst])?
                 }
                 Copy(dst, src) => writeln!(f, "  %{dst}: {} = copy %{src}", self.slots[*dst])?,
                 Address(dst, src) => {

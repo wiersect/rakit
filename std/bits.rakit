@@ -1,0 +1,28 @@
+pub const WIDTH: u64 = 64
+const INDEX_MASK: u64 = WIDTH - 1
+
+pub fn count_ones(value: u64) -> u32 {
+    var bits = value
+    var count: u32 = 0
+    while bits != 0 {
+        bits = bits & (bits - 1)
+        count = count + 1
+    }
+    return count
+}
+
+pub fn is_power_of_two(value: u64) -> bool {
+    if value == 0 { return false }
+    return (value & (value - 1)) == 0
+}
+
+// Normalize the count before shifting, including for multiples of 64.
+pub fn rotate_left(value: u64, count: u64) -> u64 {
+    let n = count & INDEX_MASK
+    if n == 0 { return value }
+    return (value << n) | (value >> (WIDTH - n))
+}
+
+pub fn rotate_right(value: u64, count: u64) -> u64 {
+    return rotate_left(value, WIDTH - (count & INDEX_MASK))
+}

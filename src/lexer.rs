@@ -70,9 +70,10 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                     i += 1;
                 }
                 match &source[start..i] {
-                    "fn" | "struct" | "let" | "var" | "mut" | "return" | "if" | "else"
-                    | "while" | "break" | "continue" | "true" | "false" | "bool" | "i8" | "u8"
-                    | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => Kind::Keyword,
+                    "import" | "pub" | "const" | "as" | "fn" | "struct" | "let" | "var" | "mut"
+                    | "return" | "if" | "else" | "while" | "break" | "continue" | "true"
+                    | "false" | "bool" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64"
+                    | "u64" => Kind::Keyword,
                     _ => Kind::Name,
                 }
             }

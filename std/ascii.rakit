@@ -1,0 +1,26 @@
+pub const LF: u8 = 10
+pub const SPACE: u8 = 32
+const CASE_BIT: u8 = 0x20
+
+fn between(byte: u8, low: u8, high: u8) -> bool {
+    if byte < low { return false }
+    return byte <= high
+}
+
+pub fn is_digit(byte: u8) -> bool {
+    return between(byte, 0x30, 0x39)
+}
+
+pub fn is_alpha(byte: u8) -> bool {
+    return between(byte | CASE_BIT, 0x61, 0x7A)
+}
+
+pub fn to_lower(byte: u8) -> u8 {
+    if is_alpha(byte) { return byte | CASE_BIT }
+    return byte
+}
+
+pub fn to_upper(byte: u8) -> u8 {
+    if is_alpha(byte) { return byte & ~CASE_BIT }
+    return byte
+}

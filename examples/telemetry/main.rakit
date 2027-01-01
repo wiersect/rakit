@@ -1,0 +1,12 @@
+import sensors.scale as adc
+
+const MIDPOINT: u16 = ((adc.MAX_CODE + 1) / 2) as u16
+
+fn main() -> i32 {
+    let sample = adc.Reading { channel: 3, raw: MIDPOINT }
+    io.println("Channel")
+    io.println(sample.channel)
+    io.println("Millivolts")
+    io.println(adc.millivolts(&sample))
+    return 0
+}

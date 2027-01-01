@@ -1,5 +1,6 @@
 //! Resolve names, check types and control flow, and lower into typed slots.
 use crate::ast::{self, Binary, Expr, ExprKind, Name, Stmt, StmtKind, Type, Unary};
+use crate::constants::Value;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{Function, Inst, Label, Slot};
 use crate::layout::Layout;
@@ -23,7 +24,13 @@ struct Loan {
 type Result<T> = std::result::Result<T, Diagnostic>;
 type Signatures<'a> = HashMap<&'a str, &'a ast::Function>;
 
-pub fn lower(source: &[ast::Function], layouts: &[Layout]) -> Result<Vec<Function>> {
+type Constants = HashMap<String, Value>;
+
+pub fn lower(
+    source: &[ast::Function],
+    layouts: &[Layout],
+    constants: &Constants,
+) -> Result<Vec<Function>> {
     // Collect every signature first so forward calls and recursion work.
     let mut functions = HashMap::new();
     for function in source {
@@ -76,13 +83,14 @@ pub fn lower(source: &[ast::Function], layouts: &[Layout]) -> Result<Vec<Functio
 
     source
         .iter()
-        .map(|function| Checker::new(&functions, function, layouts).finish(function))
+        .map(|function| Checker::new(&functions, function, layouts, constants).finish(function))
         .collect()
 }
 
 struct Checker<'a> {
     functions: &'a Signatures<'a>,
     layouts: &'a [Layout],
+    constants: &'a Constants,
     scopes: Vec<HashMap<&'a str, Binding>>,
     loans: Vec<Loan>,
     moved: HashSet<&'a str>,
@@ -92,10 +100,16 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn new(functions: &'a Signatures<'a>, function: &ast::Function, layouts: &'a [Layout]) -> Self {
+    fn new(
+        functions: &'a Signatures<'a>,
+        function: &ast::Function,
+        layouts: &'a [Layout],
+        constants: &'a Constants,
+    ) -> Self {
         Self {
             functions,
             layouts,
+            constants,
             scopes: vec![HashMap::new()],
             loans: Vec::new(),
             moved: HashSet::new(),
@@ -286,7 +300,11 @@ impl<'a> Checker<'a> {
                     .map(|field| field.ty.into())
             }
             ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf(..) => Some(Type::I32),
-            ExprKind::Var(name) => self.lookup(name).map(|b| self.ir.slots[b.slot]),
+            ExprKind::Cast(_, target) => Some(*target),
+            ExprKind::Var(name) => self
+                .lookup(name)
+                .map(|b| self.ir.slots[b.slot])
+                .or_else(|| self.constants.get(name).map(|v| v.ty)),
             ExprKind::Len(_) => Some(Type::I32),
             ExprKind::Deref(e) => match self.hint(e) {
                 Some(Type::Ref(s, _)) => Some(s.into()),
@@ -356,7 +374,20 @@ impl<'a> Checker<'a> {
                 let offset = self.layouts[*id].field(name)?.offset;
                 self.constant(Type::I32, offset as u64)
             }
-            ExprKind::Var(_) => self.read_binding(expr)?,
+            ExprKind::Var(name) => match self.constants.get(name) {
+                Some(value) => self.constant(value.ty, value.bits),
+                None => self.read_binding(expr)?,
+            },
+            ExprKind::Cast(arg, target) => {
+                let src = self.expr(arg, None)?;
+                let ty = self.ir.slots[src];
+                if !ty.integer() || !target.integer() {
+                    return Err(Diagnostic::new(span, "a cast requires integer types"));
+                }
+                let dst = self.slot(*target);
+                self.ir.body.push(Inst::Cast(dst, src));
+                dst
+            }
             ExprKind::Index(base, index) => {
                 let (ptr, _) = self.index_address(base, index, false)?;
                 self.load(ptr)

@@ -7,10 +7,12 @@
 mod ast;
 mod backend;
 mod check;
+mod constants;
 mod diagnostic;
 mod ir;
 mod layout;
 mod lexer;
+mod modules;
 mod parser;
 
 pub use diagnostic::{Diagnostic, Span};
@@ -22,16 +24,25 @@ pub struct Program {
     layouts: Vec<layout::Layout>,
 }
 
-/// Parse and check a complete single-file program.
+/// Check in-memory source with access to embedded standard modules only.
 pub fn compile(source: &str) -> Result<Program, Diagnostic> {
-    let syntax = parser::parse(source)?;
+    modules::memory(source)
+}
+
+/// Load a program and its imports, reporting errors in the originating file.
+pub fn compile_file(path: impl AsRef<std::path::Path>) -> Result<Program, String> {
+    modules::file(path.as_ref())
+}
+
+fn compile_module(syntax: &ast::Module) -> Result<Program, Diagnostic> {
     let layouts = syntax
         .structs
         .iter()
         .map(layout::Layout::new)
         .collect::<Result<Vec<_>, _>>()?;
+    let constants = constants::evaluate(&syntax.constants, &layouts)?;
     Ok(Program {
-        functions: check::lower(&syntax.functions, &layouts)?,
+        functions: check::lower(&syntax.functions, &layouts, &constants)?,
         layouts,
     })
 }

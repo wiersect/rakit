@@ -1,0 +1,23 @@
+import std.ascii
+import std.bits
+import std.io as out
+
+// Track the distinct letters in a stream of ASCII bytes, ignoring case.
+const FIRST: u8 = 0x61
+
+fn main() -> i32 {
+    let bytes: [u8; 6] = [0x52, 0x61, 0x4B, 0x49, 0x54, 0x72]
+    var seen: u64 = 0
+    var i = 0
+    while i < bytes.len {
+        let byte = bytes[i]
+        if ascii.is_alpha(byte) {
+            let index = (ascii.to_lower(byte) - FIRST) as u64
+            seen = seen | (1 << index)
+        }
+        i = i + 1
+    }
+    out.println("Distinct letters")
+    out.println(bits.count_ones(seen))
+    return 0
+}

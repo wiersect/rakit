@@ -83,7 +83,7 @@ fn run() -> Result<(), String> {
             }
             _ => {
                 if input.is_some() {
-                    return Err("error: expected a single input file".into());
+                    return Err("error: expected a single entry file".into());
                 }
                 input = Some(PathBuf::from(arg));
             }
@@ -97,10 +97,7 @@ fn run() -> Result<(), String> {
     if mode == Mode::Check && output.is_some() {
         return Err("error: --check does not accept an output path".into());
     }
-    let source = fs::read_to_string(&input)
-        .map_err(|e| format!("error: cannot read '{}': {e}", input.display()))?;
-    let program =
-        rakitc::compile(&source).map_err(|e| e.render(&input.to_string_lossy(), &source))?;
+    let program = rakitc::compile_file(&input)?;
     let contents = match mode {
         Mode::Check => return Ok(()),
         Mode::Ir => program.ir(),

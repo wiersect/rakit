@@ -93,7 +93,7 @@ fn division(out: &mut String, op: Binary, ty: Type, index: usize) {
         }
         writeln!(
             out,
-            "    jne .divide{index}\n    cmp {c}, -1\n    je rakit_overflow\n.divide{index}:"
+            "    jne .divide${index}\n    cmp {c}, -1\n    je rakit_overflow\n.divide${index}:"
         )
         .unwrap();
         let extend = match ty.bytes() {

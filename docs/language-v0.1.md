@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.3** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.4** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -10,13 +10,13 @@ covers future work.
 
 ### Source text
 
-A program occupies one UTF-8 file with a `.rakit` extension. Names are
+Each source module occupies one UTF-8 file with a `.rakit` extension. Names are
 case-sensitive and match `[A-Za-z_][A-Za-z0-9_]*`. A `//` comment extends
 to the next line feed or end of file. A line break acts like a space.
 
-Rakit reserves all scalar type names as well as
-`fn`, `struct`, `let`, `var`, `mut`, `return`, `if`, `else`, `while`, `break`,
-`continue`, `true` and `false`. The word `packed` acts as a modifier before
+Rakit reserves all scalar type names as well as `import`, `as`, `pub`,
+`const`, `fn`, `struct`, `let`, `var`, `mut`, `return`, `if`, `else`, `while`,
+`break`, `continue`, `true` and `false`. The word `packed` acts as a modifier before
 `struct` and remains available as a name elsewhere.
 
 A decimal integer uses one or more digits. A hexadecimal integer starts
@@ -31,24 +31,29 @@ square brackets indicate optional syntax. The lexical rules above define
 `text`. The type and storage rules below further restrict expressions.
 
 ```ebnf
-program     = declaration, { declaration } ;
-declaration = function | structure ;
+module      = { import }, { declaration } ;
+import      = "import", name, { ".", name }, [ "as", name ], [ ";" ] ;
+declaration = [ "pub" ], ( function | structure | constant ) ;
+constant    = "const", name, ":", scalar, "=", expression, [ ";" ] ;
+qualified   = [ name, "." ], name ;
 structure   = [ "packed" ], "struct", name, "{", field, { ",", field }, [ "," ], "}" ;
 field       = name, ":", scalar ;
 function    = "fn", name, "(", [ parameters ], ")", "->", type, block ;
 parameters  = parameter, { ",", parameter }, [ "," ] ;
 parameter   = name, ":", type ;
-type        = [ "&", [ "mut" ] ], ( scalar | name | "[", scalar, ";", decimal, "]" ) ;
-scalar      = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "bool" ;
+type        = [ "&", [ "mut" ] ], ( scalar | qualified | "[", scalar, ";", decimal, "]" ) ;
+scalar      = integer | "bool" ;
+integer     = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" ;
 block       = "{", { statement }, "}" ;
 statement   = simple, [ ";" ] | block | "while", expression, block
             | "if", expression, block, [ "else", block ] ;
 simple      = ( "let" | "var" ), name, [ ":", type ], "=", expression
             | target, "=", expression | call
             | "return", expression | "break" | "continue"
-            | "io", ".", "println", "(", ( text | expression ), ")" ;
+            | output, ".", "println", "(", ( text | expression ), ")" ;
+output      = "io" | name ;
 target      = name | "*", name | name, "[", expression, "]" | name, ".", name ;
-call        = name, "(", [ arguments ], ")" ;
+call        = qualified, "(", [ arguments ], ")" ;
 expression  = comparison, { ( "==" | "!=" ), comparison } ;
 comparison  = bit_or, { ( "<" | "<=" | ">" | ">=" ), bit_or } ;
 bit_or      = bit_xor, { "|", bit_xor } ;
@@ -56,18 +61,19 @@ bit_xor     = bit_and, { "^", bit_and } ;
 bit_and     = shift, { "&", shift } ;
 shift       = sum, { ( "<<" | ">>" ), sum } ;
 sum         = product, { ( "+" | "-" ), product } ;
-product     = unary, { ( "*" | "/" | "%" ), unary } ;
+product     = cast, { ( "*" | "/" | "%" ), cast } ;
+cast        = unary, { "as", integer } ;
 unary       = ( "-" | "!" | "~" | "*" | "&", [ "mut" ] ), unary | postfix ;
 postfix     = primary, { "[", expression, "]" | ".", name } ;
-primary     = decimal | hex | "true" | "false" | name | call | layout
+primary     = decimal | hex | "true" | "false" | qualified | call | layout
             | "[", arguments, "]" | "(", expression, ")"
-            | name, "{", init, { ",", init }, [ "," ], "}"
+            | qualified, "{", init, { ",", init }, [ "," ], "}"
             | ( "add" | "sub" | "mul" ), ".", "wrap",
               "(", expression, ",", expression, [ "," ], ")" ;
 init        = name, ":", expression ;
 arguments   = expression, { ",", expression }, [ "," ] ;
-layout      = ( "size_of" | "align_of" ), "(", name, [ "," ], ")"
-            | "offset_of", "(", name, ",", name, [ "," ], ")" ;
+layout      = ( "size_of" | "align_of" ), "(", qualified, [ "," ], ")"
+            | "offset_of", "(", qualified, ",", name, [ "," ], ")" ;
 ```
 
 Semicolons are optional after simple statements. The token sequence
@@ -76,9 +82,66 @@ Use a semicolon before a parenthesized statement to separate it from a
 possible call. A struct literal begins with `Name { field:`, so the
 braces in `if flag { work() }` delimit a block.
 
+### Modules and visibility
+
+Imports precede every declaration. In any source file, `import foo.bar`
+loads `foo/bar.rakit` relative to the entry file's directory. Paths consist
+of identifiers separated by dots. Parent traversal is unavailable, and a
+symlink that resolves outside the entry directory is rejected.
+
+The default alias is the last component, so `bar.read()` calls a function in
+`foo.bar`. Write `import foo.bar as data` to use `data.read()` instead.
+Within a module, each path and alias must be unique. A declaration cannot
+reuse an import alias. The aliases `add`,
+`sub` and `mul` are reserved, and only `std.io` may use `io`. The compiler
+loads each module path once across the program and rejects import cycles.
+
+Declarations are private by default. Use `pub fn`, `pub const`, `pub struct`
+or `pub packed struct` to export a declaration. All fields of a public
+struct are visible. Public function signatures cannot expose private
+structs. For example, `data.Header` can appear in a type,
+literal or layout query. Imports are local to the importing module and
+cannot be re-exported.
+
+The compiler embeds [`std.math`](../std/math.rakit),
+[`std.ascii`](../std/ascii.rakit) and [`std.bits`](../std/bits.rakit).
+The built-in `std.io` module supports `io.println` without an import.
+An explicit import can give it another name.
+
+```rakit
+import std.bits
+import std.io as out
+
+const FLAGS: u64 = MASK as u64
+const MASK: u8 = 0xf0
+
+fn main() -> i32 {
+    out.println(bits.count_ones(FLAGS))
+    return 0
+}
+```
+
+This program prints `4`. The compiler evaluates `FLAGS` before execution.
+The call to `bits.count_ones` runs inside `main`.
+
+### Constants
+
+A top-level `const` requires an explicit scalar type and an initializer.
+Its value can be read but has no storage to assign to or borrow.
+The compiler evaluates every constant, including unused declarations.
+An initializer can use literals, other constants (including forward
+references), arithmetic, bitwise operations, comparisons, boolean
+inversion, wrapping intrinsics, layout queries and integer casts.
+Function calls are invalid. A dependency chain may contain at most 128
+constants and cannot contain a cycle.
+
+The same numeric rules apply at compile time and runtime. In a constant
+initializer, overflow, division by zero, invalid shifts and out-of-range
+casts produce compiler diagnostics.
+
 ### Functions and control flow
 
-Every program defines exactly one `fn main() -> i32`. Functions and
+The entry module defines exactly one `fn main() -> i32`. Functions and
 struct types are visible throughout the file. The compiler checks every
 function, including unused ones. Recursion and forward calls are allowed.
 
@@ -104,8 +167,9 @@ or conditional for which no path falls through.
 Parameters and `let` bindings are immutable. A `var` binding is mutable.
 Each local requires an initializer. Its name becomes visible after the
 initializer finishes and remains in scope until the block ends. A binding
-cannot reuse a visible local or parameter name. Sibling blocks may reuse
-names. Functions and local values have separate namespaces.
+cannot reuse a visible local, parameter, module constant or import alias.
+Sibling blocks may reuse local names. Functions and local values have
+separate namespaces.
 
 | Signed type | Unsigned type | Size and natural alignment |
 | --- | --- | --- |
@@ -135,6 +199,19 @@ Decimal and hex literals denote magnitudes. The compiler checks that a
 literal, including a leading minus when present, fits the selected type.
 For example, `let low: i8 = -128` and `let mask: u8 = 0xff` are valid.
 The initializer in `let x: i8 = 0xff` is 255 and exceeds the signed range.
+
+### Checked integer casts
+
+`expr as T` converts between integer types while preserving the mathematical
+value. If that value is outside the range of `T`, the operation fails
+instead of wrapping. For example, `255 as u8` succeeds and `-1 as u8`
+fails. Boolean and reference conversions are unavailable.
+
+The operand is typed independently of the destination. An untyped literal
+defaults to `i32`, so `4294967295 as u64` fails before the cast. Use
+`let wide: u64 = 4294967295` to supply the intended literal type directly.
+Casts follow prefix operators and group left to right. In
+`-1 as i64 as i16`, both casts receive the value −1.
 
 ### Arrays and indexing
 
@@ -231,8 +308,9 @@ This program prints `9`. Reading `input` after the move or accessing
 
 ### Standard output
 
-`io.println` takes one scalar expression or double-quoted UTF-8 text
-literal and writes its value followed by a line feed. Integers print in
+`io.println` (or `println` under a `std.io` alias) takes one scalar
+expression or double-quoted UTF-8 text literal and writes its value
+followed by a line feed. Integers print in
 decimal and booleans as `true` or `false`. Text literals are available
 only as direct arguments to this built-in statement.
 
@@ -251,6 +329,7 @@ the same type, including shift counts.
 | --- | --- | --- |
 | `[i]`, `.len`, `.field` | Named array, struct or corresponding reference | Element, `i32` length or field |
 | Prefix `&`, `&mut`, `*`, `-`, `!`, `~` | See prefix rules below | Reference or scalar |
+| `as T` | Integer | Destination integer type `T` |
 | `*`, `/`, `%` | Integer | Operand type |
 | `+`, `-` | Integer | Operand type |
 | `<<`, `>>` | Integer | Operand type |
@@ -285,13 +364,15 @@ The runtime checks the full count before shifting.
 | Array index outside bounds | 103 |
 | Unrecoverable standard output write error | 104 |
 | Shift count negative or at least the operand width in bits | 105 |
+| Integer cast outside the destination range | 106 |
 
 The first trap exits without a message. Programs may also return these
-statuses explicitly. Expressions such as `1 / 0` and `1 << 32` pass type
-checking and trap when evaluated.
+statuses explicitly. In a function body, expressions such as `1 / 0`,
+`1 << 32` and `256 as u8` pass type checking and trap when evaluated.
 
 ### Bootstrap limits
 
+Import chains may contain up to 64 modules including the entry module.
 Expression nesting is limited to 64 levels, including grouped expressions,
 calls, operators and leaves. Blocks, branches and loops share a separate
 64-level limit per function. Each struct and each function's local storage
@@ -301,7 +382,7 @@ total stack use and no stable external calling convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.3.
+**Draft only.** These features remain outside compiler 0.0.4.
 
 A future slice `&[T]` would borrow elements with a runtime length. Dynamic
 allocation would require an explicit allocator, a fallible result and

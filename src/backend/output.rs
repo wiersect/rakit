@@ -30,24 +30,13 @@ impl Output {
     }
 
     pub fn value(&mut self, out: &mut String, ty: Type, offset: usize) {
-        // Extend once for the shared decimal printer. Unsigned 64-bit
-        // values can have their top bit set, so pass signedness explicitly.
-        let load = match (ty.bytes(), ty.signed()) {
-            (1, true) => "movsx rax, byte",
-            (1, false) => "movzx eax, byte",
-            (2, true) => "movsx rax, word",
-            (2, false) => "movzx eax, word",
-            (4, true) => "movsxd rax,",
-            (4, false) => "mov eax,",
-            (8, _) => "mov rax,",
-            _ => unreachable!(),
-        };
-        writeln!(out, "    {load} [rbp - {offset}]").unwrap();
+        super::load_extended(out, ty, offset);
         if ty == Type::Bool {
             self.booleans = true;
             out.push_str("    call rakit_print_bool\n");
         } else {
             self.numbers = true;
+            // Unsigned 64-bit values can have their top bit set.
             out.push_str(if ty.signed() {
                 "    mov r8, rax\n"
             } else {

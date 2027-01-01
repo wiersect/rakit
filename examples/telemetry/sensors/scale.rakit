@@ -1,0 +1,16 @@
+import std.math
+
+pub const MAX_CODE: i32 = (1 << 10) - 1
+pub const REFERENCE_MV: u16 = 3300
+
+pub struct Reading {
+    channel: u8,
+    raw: u16,
+}
+
+// Saturate readings above the 10-bit range and round to the nearest millivolt.
+pub fn millivolts(sample: &Reading) -> u16 {
+    let code = math.clamp(sample.raw as i32, 0, MAX_CODE)
+    let scaled = code * (REFERENCE_MV as i32)
+    return ((scaled + MAX_CODE / 2) / MAX_CODE) as u16
+}

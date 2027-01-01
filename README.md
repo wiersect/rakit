@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.3** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.4** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,9 +46,78 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.3
+## What's new in 0.0.4
 
-Rakit now supports signed and unsigned integers at 8, 16, 32 and 64 bits.
+Programs can span several source files. The [telemetry example](examples/telemetry/main.rakit)
+reads a channel and converts its 10-bit sample to millivolts. Its entry file
+imports the [conversion module](examples/telemetry/sensors/scale.rakit) as
+`adc`. That module uses `std.math` to clamp the reading before scaling it.
+
+```rakit
+import sensors.scale as adc
+
+const MIDPOINT: u16 = ((adc.MAX_CODE + 1) / 2) as u16
+
+fn main() -> i32 {
+    let sample = adc.Reading { channel: 3, raw: MIDPOINT }
+    io.println("Channel")
+    io.println(sample.channel)
+    io.println("Millivolts")
+    io.println(adc.millivolts(&sample))
+    return 0
+}
+```
+
+```sh
+./bin/rakitc examples/telemetry/main.rakit -o telemetry
+./telemetry
+```
+
+```text
+Channel
+3
+Millivolts
+1652
+```
+
+Each dotted path starts in the entry file's directory. Here
+`sensors.scale` resolves to `sensors/scale.rakit`. Only declarations
+marked `pub` are visible through the alias. Imported modules can share
+dependencies and the compiler loads each module path once.
+
+The compiler computes `MIDPOINT` as 512 at compile time. The `as u16`
+conversion checks that the result fits. An out-of-range cast in a constant
+fails compilation. In a function, a failed cast exits with status 106.
+
+### Embedded standard library
+
+The compiler includes the standard modules. You can copy `bin/rakitc` to a
+different directory and use the same imports. Three modules are written
+in Rakit, and the compiler implements `std.io` directly.
+
+| Import | Available operations |
+| --- | --- |
+| [`std.math`](std/math.rakit) | `min`, `max` and `clamp` for `i32`, `magnitude` from `i32` to `u32`, and `gcd` for `u64` |
+| [`std.bits`](std/bits.rakit) | `WIDTH`, `count_ones`, `is_power_of_two`, `rotate_left` and `rotate_right` for 64-bit unsigned integers |
+| [`std.ascii`](std/ascii.rakit) | `LF`, `SPACE`, `is_alpha`, `is_digit`, `to_lower` and `to_upper` for bytes |
+| `std.io` | `println` for text literals and scalar values. The name `io.println` also works without an import. |
+
+The [letter counter](examples/stdlib.rakit) uses a bit mask to count the
+distinct letters in six ASCII bytes, ignoring case. It prints **5**.
+
+```sh
+./bin/rakitc examples/stdlib.rakit -o stdlib
+./stdlib
+```
+
+See [modules and visibility](docs/language-v0.1.md#modules-and-visibility),
+[constants](docs/language-v0.1.md#constants) and
+[checked integer casts](docs/language-v0.1.md#checked-integer-casts) for the
+language rules.
+
+## Inspect memory layout and bits
+
+Rakit supports signed and unsigned integers at 8, 16, 32 and 64 bits.
 Write hexadecimal values with `0x` and use `&`, `|`, `^`, `~`, `<<` and `>>`
 to operate on the bits of the declared type. Arithmetic checks overflow at
 that width. Negative or out-of-range shift counts exit with status 105.
@@ -187,6 +256,8 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [telemetry/main.rakit](examples/telemetry/main.rakit) | Convert a sensor reading using a local module and checked casts | 0 |
+| [stdlib.rakit](examples/stdlib.rakit) | Count letters using `std.ascii` and `std.bits` | 0 |
 | [layout.rakit](examples/layout.rakit) | Compare struct layouts and update packed fields | 0 |
 | [bitset.rakit](examples/bitset.rakit) | Set and count bits in a 64-bit channel mask | 0 |
 | [hello.rakit](examples/hello.rakit) | Print a UTF-8 literal | 0 |
@@ -246,10 +317,11 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.3 supports single-file programs with integer and boolean values,
-mutable locals, fixed arrays, structs, scoped references, functions, recursion, branches,
-loops, and standard output. Generated programs use Linux system calls and
-require no C runtime or garbage collector.
+Version 0.0.4 supports multi-file programs with integer and boolean values,
+compile-time constants, mutable locals, fixed arrays, structs, scoped
+references, functions, recursion, branches, loops and standard output.
+Generated programs use Linux system calls and require no C runtime or
+garbage collector.
 
 References are typed, non-null pointers to live stack storage. The compiler
 uses lexical borrow scopes and treats each array or struct as one borrowable

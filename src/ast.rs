@@ -160,14 +160,24 @@ pub struct Name {
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Module {
+    pub constants: Vec<Constant>,
     pub structs: Vec<StructDef>,
     pub functions: Vec<Function>,
 }
 
 #[derive(Debug)]
+pub struct Constant {
+    pub name: Name,
+    pub public: bool,
+    pub ty: Type,
+    pub value: Expr,
+}
+
+#[derive(Debug)]
 pub struct StructDef {
+    pub public: bool,
     pub name: Name,
     pub packed: bool,
     pub fields: Vec<(Name, Scalar)>,
@@ -175,6 +185,7 @@ pub struct StructDef {
 
 #[derive(Debug)]
 pub struct Function {
+    pub public: bool,
     pub name: Name,
     pub params: Vec<(Name, Type)>,
     pub result: Type,
@@ -211,6 +222,7 @@ pub struct Expr {
 
 #[derive(Debug)]
 pub enum ExprKind {
+    Cast(Box<Expr>, Type),
     Struct(usize, Vec<(Name, Expr)>),
     Field(Box<Expr>, Name),
     SizeOf(usize),

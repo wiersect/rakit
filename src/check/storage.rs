@@ -11,6 +11,12 @@ impl<'a> Checker<'a> {
         let ExprKind::Var(name) = &expr.kind else {
             return Err(Diagnostic::new(expr.span, "expected a named binding"));
         };
+        if self.constants.contains_key(name) {
+            return Err(Diagnostic::new(
+                expr.span,
+                format!("constant '{name}' has no writable or borrowable storage"),
+            ));
+        }
         let binding = self
             .lookup(name)
             .ok_or_else(|| Diagnostic::new(expr.span, format!("unknown binding '{name}'")))?;

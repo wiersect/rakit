@@ -1,24 +1,46 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    Binary, Expr, ExprKind, Function, Module, Name, Scalar, Stmt, StmtKind, StructDef, Type, Unary,
+    Binary, Constant, Expr, ExprKind, Function, Module, Name, Scalar, Stmt, StmtKind, StructDef,
+    Type, Unary,
 };
 use crate::diagnostic::{Diagnostic, Span};
-use crate::lexer::{self, Kind, Token};
+use crate::lexer::{Kind, Token};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 const MAX_DEPTH: usize = 64;
 const MAX_ARRAY_LENGTH: usize = 65_536;
+const CAST_PRECEDENCE: u8 = 9;
 
+#[cfg(test)]
 pub fn parse(source: &str) -> Result<Module> {
-    let tokens = lexer::lex(source)?;
+    parse_tokens(
+        crate::lexer::lex(source)?,
+        0,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+/// Parse a module after the loader has removed its imports. The loader
+/// supplies global source spans, an EOF token and the first local type ID.
+pub fn parse_tokens(
+    tokens: Vec<Token<'_>>,
+    offset: usize,
+    external: &HashMap<String, usize>,
+    aliases: &HashMap<&str, &str>,
+) -> Result<Module> {
     // Collect struct names in source order so signatures and literals can use
     // types declared later. Comments and text literals never produce keywords.
     let mut types = HashMap::new();
+    let mut layout_functions = HashSet::new();
     for pair in tokens.windows(2) {
         let name = pair[1];
+        if pair[0].text == "fn" && matches!(name.text, "size_of" | "align_of" | "offset_of") {
+            layout_functions.insert(name.text);
+        }
         if pair[0].text == "struct" && name.kind == Kind::Name {
-            let index = types.len();
+            let index = offset + types.len();
             if types.insert(name.text, index).is_some() {
                 return Err(Diagnostic::new(
                     name.span,
@@ -30,16 +52,22 @@ pub fn parse(source: &str) -> Result<Module> {
     let mut parser = Parser {
         tokens,
         types,
+        external,
+        aliases,
+        layout_functions,
         pos: 0,
     };
     let mut functions = Vec::new();
     let mut structs = Vec::new();
+    let mut constants = Vec::new();
     while parser.current().kind != Kind::Eof {
+        let public = parser.take("pub");
         match parser.current().text {
-            "fn" => functions.push(parser.function()?),
+            "fn" => functions.push(parser.function(public)?),
+            "const" => constants.push(parser.constant(public)?),
             "packed" | "struct" => {
-                let def = parser.structure()?;
-                if parser.types.get(def.name.text.as_str()) != Some(&structs.len()) {
+                let def = parser.structure(public)?;
+                if parser.types.get(def.name.text.as_str()) != Some(&(offset + structs.len())) {
                     return Err(Diagnostic::new(
                         def.name.span,
                         "invalid struct declaration order",
@@ -47,22 +75,29 @@ pub fn parse(source: &str) -> Result<Module> {
                 }
                 structs.push(def);
             }
-            _ => return Err(parser.expected("a function or struct declaration")),
+            _ => return Err(parser.expected("a function, struct or constant declaration")),
         }
     }
     if parser.types.len() != structs.len() {
         return Err(parser.expected("a top-level struct definition"));
     }
-    Ok(Module { structs, functions })
+    Ok(Module {
+        structs,
+        functions,
+        constants,
+    })
 }
 
-struct Parser<'s> {
+struct Parser<'s, 'm> {
     tokens: Vec<Token<'s>>,
     types: HashMap<&'s str, usize>,
+    external: &'m HashMap<String, usize>,
+    aliases: &'m HashMap<&'m str, &'m str>,
+    layout_functions: HashSet<&'s str>,
     pos: usize,
 }
 
-impl<'s> Parser<'s> {
+impl<'s> Parser<'s, '_> {
     fn current(&self) -> Token<'s> {
         self.tokens[self.pos]
     }
@@ -109,6 +144,31 @@ impl<'s> Parser<'s> {
         })
     }
 
+    fn qualified(&mut self, alias: Token<'s>) -> Result<Name> {
+        self.expect(".")?;
+        if !self.aliases.contains_key(alias.text) {
+            return Err(Diagnostic::new(
+                alias.span,
+                format!("unknown module alias '{}'", alias.text),
+            ));
+        }
+        let member = self.name()?;
+        Ok(Name {
+            text: format!("{}.{}", alias.text, member.text),
+            span: self.span_from(alias.span.start),
+        })
+    }
+
+    fn struct_id(&self, name: &Name) -> Result<usize> {
+        self.types
+            .get(name.text.as_str())
+            .or_else(|| self.external.get(&name.text))
+            .copied()
+            .ok_or_else(|| {
+                Diagnostic::new(name.span, format!("unknown struct type '{}'", name.text))
+            })
+    }
+
     fn scalar(&mut self) -> Result<Scalar> {
         let scalar = match self.current().text {
             "i8" => Scalar::I8,
@@ -131,10 +191,13 @@ impl<'s> Parser<'s> {
         let mutable = borrowed && self.take("mut");
         if self.current().kind == Kind::Name {
             let token = self.current();
-            let &id = self.types.get(token.text).ok_or_else(|| {
-                Diagnostic::new(token.span, format!("unknown type '{}'", token.text))
-            })?;
-            self.pos += 1;
+            let name = if self.tokens[self.pos + 1].text == "." {
+                self.pos += 1;
+                self.qualified(token)?
+            } else {
+                self.name()?
+            };
+            let id = self.struct_id(&name)?;
             return Ok(if borrowed {
                 Type::StructRef(id, mutable)
             } else {
@@ -188,7 +251,23 @@ impl<'s> Parser<'s> {
         Ok(items)
     }
 
-    fn function(&mut self) -> Result<Function> {
+    fn constant(&mut self, public: bool) -> Result<Constant> {
+        self.expect("const")?;
+        let name = self.name()?;
+        self.expect(":")?;
+        let ty = self.scalar()?.into();
+        self.expect("=")?;
+        let value = self.expression()?;
+        self.take(";");
+        Ok(Constant {
+            name,
+            public,
+            ty,
+            value,
+        })
+    }
+
+    fn function(&mut self, public: bool) -> Result<Function> {
         self.expect("fn")?;
         let name = self.name()?;
         self.expect("(")?;
@@ -202,13 +281,14 @@ impl<'s> Parser<'s> {
         let body = self.block(0)?;
         Ok(Function {
             name,
+            public,
             params,
             result,
             body,
         })
     }
 
-    fn structure(&mut self) -> Result<StructDef> {
+    fn structure(&mut self, public: bool) -> Result<StructDef> {
         let packed = self.take("packed");
         self.expect("struct")?;
         let name = self.name()?;
@@ -237,6 +317,7 @@ impl<'s> Parser<'s> {
         })?;
         Ok(StructDef {
             name,
+            public,
             packed,
             fields,
         })
@@ -284,7 +365,7 @@ impl<'s> Parser<'s> {
 
     fn simple_statement(&mut self) -> Result<StmtKind> {
         let token = self.current();
-        if token.text == "io"
+        if (token.text == "io" || self.aliases.get(token.text) == Some(&"std.io"))
             && self.tokens[self.pos + 1].text == "."
             && self.tokens[self.pos + 2].text == "println"
             && self.tokens[self.pos + 3].text == "("
@@ -382,6 +463,28 @@ impl<'s> Parser<'s> {
                 return Err(expression_limit(self.span_from(start)));
             }
         }
+        // Casts apply to the complete prefix expression. Each additional
+        // cast consumes the previous result before any binary operation.
+        while min_prec <= CAST_PRECEDENCE && self.current().text == "as" {
+            let value = Expr {
+                kind,
+                span: self.span_from(start),
+            };
+            self.pos += 1;
+            let token = self.current();
+            let ty = Type::from(self.scalar()?);
+            if !ty.integer() {
+                return Err(Diagnostic::new(
+                    token.span,
+                    "a cast requires an integer destination type",
+                ));
+            }
+            height += 1;
+            if depth + height > MAX_DEPTH {
+                return Err(expression_limit(self.span_from(start)));
+            }
+            kind = ExprKind::Cast(Box::new(value), ty);
+        }
         while let Some((op, prec)) = infix(self.current().text) {
             // A semicolon-free binding may be followed by `*p = value`.
             // A lone `*` or `* p ==` still belongs to this expression.
@@ -434,7 +537,7 @@ impl<'s> Parser<'s> {
             }
             "-" | "!" | "~" | "*" | "&" => {
                 let mutable = token.text == "&" && self.take("mut");
-                let (arg, height) = self.expr(9, depth + 1)?;
+                let (arg, height) = self.expr(CAST_PRECEDENCE + 1, depth + 1)?;
                 let arg = Box::new(arg);
                 let kind = match token.text {
                     "-" => ExprKind::Unary(Unary::Neg, arg),
@@ -482,16 +585,54 @@ impl<'s> Parser<'s> {
         Ok((items, height))
     }
 
-    fn named_expr(&mut self, name: Token<'s>, depth: usize) -> Result<(ExprKind, usize)> {
+    // Layout queries remain ordinary calls unless the first argument denotes
+    // a struct type. Imported types use the loader's global type IDs.
+    fn layout_id(&mut self, function: &str) -> Result<Option<usize>> {
+        let start = self.pos;
+        let first = self.tokens[start + 1];
+        if self.aliases.contains_key(first.text) && self.tokens[start + 2].text == "." {
+            self.pos += 2;
+            let name = self.qualified(first)?;
+            if matches!(self.current().text, "," | ")") {
+                let id = self.struct_id(&name);
+                if id.is_ok() || !self.layout_functions.contains(function) {
+                    return id.map(Some);
+                }
+            }
+            // A user-defined function may accept a qualified value or call.
+            self.pos = start;
+        } else if let Some(&id) = self.types.get(first.text) {
+            if matches!(self.tokens[start + 2].text, "," | ")") {
+                self.pos += 2;
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn named_expr(&mut self, token: Token<'s>, depth: usize) -> Result<(ExprKind, usize)> {
+        let dotted = self.current().text == ".";
+        let builtin = dotted
+            && matches!(
+                (token.text, self.tokens[self.pos + 1].text),
+                ("add" | "sub" | "mul", "wrap") | ("io", "println")
+            )
+            && self.tokens[self.pos + 2].text == "(";
+        let name = if dotted && !builtin && self.aliases.contains_key(token.text) {
+            self.qualified(token)?
+        } else {
+            Name {
+                text: token.text.to_owned(),
+                span: token.span,
+            }
+        };
         // A field followed by a colon disambiguates literals from conditionals
         // such as `if flag { work() }` and ordinary following blocks.
         if self.current().text == "{"
             && self.tokens[self.pos + 1].kind == Kind::Name
             && self.tokens[self.pos + 2].text == ":"
         {
-            let &id = self.types.get(name.text).ok_or_else(|| {
-                Diagnostic::new(name.span, format!("unknown struct '{}'", name.text))
-            })?;
+            let id = self.struct_id(&name)?;
             self.pos += 1;
             let mut height = 1;
             let fields = self.list("}", |p| {
@@ -503,10 +644,11 @@ impl<'s> Parser<'s> {
             })?;
             return Ok((ExprKind::Struct(id, fields), height));
         }
-        if matches!(name.text, "size_of" | "align_of" | "offset_of") && self.current().text == "(" {
-            if let Some(&id) = self.types.get(self.tokens[self.pos + 1].text) {
-                self.pos += 2;
-                let kind = match name.text {
+        if matches!(name.text.as_str(), "size_of" | "align_of" | "offset_of")
+            && self.current().text == "("
+        {
+            if let Some(id) = self.layout_id(&name.text)? {
+                let kind = match name.text.as_str() {
                     "size_of" => ExprKind::SizeOf(id),
                     "align_of" => ExprKind::AlignOf(id),
                     _ => {
@@ -524,7 +666,7 @@ impl<'s> Parser<'s> {
             && self.tokens[self.pos + 2].text == "("
         {
             self.pos += 2;
-            Some(match name.text {
+            Some(match name.text.as_str() {
                 "add" => Binary::WrapAdd,
                 "sub" => Binary::WrapSub,
                 "mul" => Binary::WrapMul,
@@ -536,7 +678,7 @@ impl<'s> Parser<'s> {
                 }
             })
         } else if self.current().text != "(" {
-            return Ok((ExprKind::Var(name.text.to_owned()), 1));
+            return Ok((ExprKind::Var(name.text), 1));
         } else {
             None
         };
@@ -552,7 +694,7 @@ impl<'s> Parser<'s> {
             })?;
             ExprKind::Binary(op, Box::new(a), Box::new(b))
         } else {
-            ExprKind::Call(name.text.to_owned(), args)
+            ExprKind::Call(name.text, args)
         };
         Ok((kind, height))
     }
@@ -641,6 +783,145 @@ mod tests {
 
         let (grouped, _) = binary(returned("(1 + 2) * 3"), Binary::Mul);
         binary(grouped, Binary::Add);
+    }
+
+    #[test]
+    fn casts_apply_after_unary_and_before_binary_operations() {
+        let (left, product) = binary(returned("-1 as i64 as u8 + x * p.tag as u8"), Binary::Add);
+        let ExprKind::Cast(first, Type::U8) = left.kind else {
+            panic!("expected the final cast")
+        };
+        let ExprKind::Cast(negative, Type::I64) = first.kind else {
+            panic!("expected the initial cast")
+        };
+        assert!(matches!(negative.kind, ExprKind::Unary(Unary::Neg, _)));
+        let (_, right) = binary(product, Binary::Mul);
+        assert!(matches!(right.kind, ExprKind::Cast(field, Type::U8)
+            if matches!(field.kind, ExprKind::Field(..))));
+        let ExprKind::Cast(value, Type::U16) = returned("*p as u16").kind else {
+            panic!("expected cast")
+        };
+        assert!(matches!(value.kind, ExprKind::Deref(_)));
+    }
+
+    #[test]
+    fn top_level_visibility_constants_and_reserved_words() {
+        let module = parse(
+            "pub const MASK: u8 = 0xff;
+             const ENABLED: bool = MASK != 0
+             pub packed struct Packet { tag: u8 }
+             struct Local { data: u16 }
+             pub fn read(p: &Packet) -> u8 { return p.tag & MASK }
+             fn main() -> i32 { return 0 }",
+        )
+        .unwrap();
+        assert!(module.constants[0].public);
+        assert_eq!(module.constants[0].name.text, "MASK");
+        assert_eq!(module.constants[0].ty, Type::U8);
+        assert!(!module.constants[1].public);
+        assert_eq!(module.constants[1].ty, Type::Bool);
+        assert!(matches!(
+            module.constants[1].value.kind,
+            ExprKind::Binary(Binary::Ne, _, _)
+        ));
+        assert!(module.structs[0].public && module.structs[0].packed);
+        assert!(!module.structs[1].public);
+        assert!(module.functions[0].public);
+        assert!(!module.functions[1].public);
+        for keyword in ["import", "pub", "const", "as"] {
+            assert!(parse(&format!("fn {keyword}() -> i32 {{ return 0 }}")).is_err());
+        }
+        for invalid in [
+            "const M = 1",
+            "const M: [i32; 1] = [1]",
+            "const R: &i32 = &x",
+            "pub pub fn f() -> i32 { return 0 }",
+            "fn f() -> i32 { return 0 as bool }",
+            "fn f() -> i32 { return 0 as &i32 }",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    fn imported(source: &str) -> Result<Module> {
+        let mut tokens = crate::lexer::lex(source)?;
+        for token in &mut tokens {
+            token.span.start += 100;
+            token.span.end += 100;
+        }
+        parse_tokens(
+            tokens,
+            7,
+            &HashMap::from([("wire.Packet".to_owned(), 3)]),
+            &HashMap::from([("wire", "wire"), ("io", "std.io"), ("add", "add")]),
+        )
+    }
+
+    #[test]
+    fn global_type_ids_and_qualified_names_use_the_import_tables() {
+        let source = "pub const LEN: i32 = size_of(wire.Packet)
+            fn read(p: &wire.Packet, q: &mut Local) -> i32 {
+                var local: Local = Local { x: 1 }
+                var a: wire.Packet = wire.Packet { tag: wire.TAG }
+                io.println(align_of(wire.Packet))
+                wire.wrap(add.wrap(1, 2))
+                return wire.read(&a) + offset_of(wire.Packet, tag)
+            }
+            struct Local { x: i32 }";
+        let module = imported(source).unwrap();
+        let item = &module.constants[0];
+        assert_eq!(item.name.span.start, 100 + source.find("LEN").unwrap());
+        assert!(matches!(item.value.kind, ExprKind::SizeOf(3)));
+        let f = &module.functions[0];
+        assert_eq!(f.params[0].1, Type::StructRef(3, false));
+        assert_eq!(f.params[1].1, Type::StructRef(7, true));
+        let StmtKind::Var(_, Some(Type::Struct(7)), local) = &f.body[0].kind else {
+            panic!()
+        };
+        assert!(matches!(local.kind, ExprKind::Struct(7, _)));
+        let StmtKind::Var(_, Some(Type::Struct(3)), value) = &f.body[1].kind else {
+            panic!()
+        };
+        let ExprKind::Struct(3, fields) = &value.kind else {
+            panic!()
+        };
+        assert!(matches!(&fields[0].1.kind, ExprKind::Var(name) if name == "wire.TAG"));
+        assert!(matches!(
+            f.body[2].kind,
+            StmtKind::PrintValue(Expr {
+                kind: ExprKind::AlignOf(3),
+                ..
+            })
+        ));
+        let StmtKind::Call(expr) = &f.body[3].kind else {
+            panic!()
+        };
+        assert!(
+            matches!(&expr.kind, ExprKind::Call(name, args) if name == "wire.wrap"
+            && matches!(args[0].kind, ExprKind::Binary(Binary::WrapAdd, _, _)))
+        );
+        let StmtKind::Return(value) = &f.body[4].kind else {
+            panic!()
+        };
+        let ExprKind::Binary(Binary::Add, call, offset) = &value.kind else {
+            panic!()
+        };
+        assert!(matches!(&call.kind, ExprKind::Call(name, _) if name == "wire.read"));
+        assert!(matches!(offset.kind, ExprKind::OffsetOf(3, _)));
+    }
+
+    #[test]
+    fn inaccessible_qualified_structs_are_rejected() {
+        for input in [
+            "fn f(x: &unknown.Packet) -> i32 {}",
+            "fn f(x: &wire.Hidden) -> i32 {}",
+            "fn f() -> i32 { let x = wire.Hidden { tag: 0 } return 0 }",
+            "const N: i32 = size_of(wire.Hidden)",
+        ] {
+            let err = imported(input).unwrap_err();
+            assert!(err.span.start >= 100 && err.span.end <= 100 + input.len());
+            assert!(err.message.contains("unknown"));
+        }
     }
 
     #[test]
@@ -992,6 +1273,7 @@ mod tests {
             format!("a{}", "[0]".repeat(10_000)),
             format!("a{}", ".len".repeat(10_000)),
             format!("a{}", ".field".repeat(10_000)),
+            format!("a{}", " as i32".repeat(10_000)),
             format!("{}0", "S { x:".repeat(10_000)),
         ] {
             let source = format!("struct S {{ x: u8 }} fn f() -> i32 {{ return {expr} }}");

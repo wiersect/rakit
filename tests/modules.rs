@@ -1,0 +1,334 @@
+mod common;
+#[path = "common/native.rs"]
+pub mod native;
+
+use common::TempDir;
+use rakitc::{compile, compile_file};
+use std::fs;
+use std::process::Command;
+
+// Invoke the compiler from the parent directory to catch accidental use of
+// the working directory or the importing module's directory as a search path.
+fn project(files: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new();
+    for (name, source) in files {
+        let path = dir.0.join("app").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    dir
+}
+
+fn check_error(files: &[(&str, &str)], expected: &str) {
+    let dir = project(files);
+    let error = compile_file(dir.0.join("app/main.rakit")).unwrap_err();
+    assert!(error.contains(expected), "expected {expected:?} in {error}");
+}
+
+fn run(dir: &TempDir, expected: &str) {
+    if !native::can_run_native() {
+        return;
+    }
+    let build = Command::new(env!("CARGO_BIN_EXE_rakitc"))
+        .current_dir(&dir.0)
+        .args(["app/main.rakit", "-o", "program"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let output = Command::new(dir.0.join("program")).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn shared_imports_keep_one_type_identity_and_distinct_private_helpers() {
+    let dir = project(&[
+        (
+            "model.rakit",
+            "
+            pub packed struct Item { tag: u8, value: i32 }
+            pub const SIZE: i32 = size_of(Item)
+            pub fn read(x: &Item) -> i32 { return x.value }
+        ",
+        ),
+        (
+            "ops/a.rakit",
+            "
+            import model as shared
+            const STEP: i32 = shared.SIZE
+            fn helper() -> i32 { return STEP }
+            pub fn apply(x: &mut shared.Item) -> i32 {
+                x.value = x.value + helper()
+                return 0
+            }
+        ",
+        ),
+        (
+            "ops/b.rakit",
+            "
+            import model
+            const STEP: i32 = 3
+            fn helper() -> i32 { return STEP }
+            pub fn apply(x: &model.Item) -> i32 { return model.read(x) * helper() }
+        ",
+        ),
+        (
+            "main.rakit",
+            "
+            import ops.a
+            import ops.b as other;
+            import model as data
+            const START: i32 = offset_of(data.Item, value) + data.SIZE
+            struct Item { value: i64 }
+            fn main() -> i32 {
+                var n: data.Item = data.Item { tag: 1, value: START }
+                a.apply(&mut n)
+                io.println(other.apply(&n))
+                io.println(align_of(data.Item))
+                io.println(size_of(Item))
+                return 0
+            }
+        ",
+        ),
+    ]);
+    let p = compile_file(dir.0.join("app/main.rakit")).unwrap();
+    assert_eq!(
+        p.layout().matches("model.Item (size 5, align 1)").count(),
+        1
+    );
+    assert_eq!(p.ir().matches("fn model.read(").count(), 1);
+    run(&dir, "33\n1\n8\n");
+}
+
+#[test]
+fn telemetry_example_works_away_from_the_source_tree() {
+    let dir = project(&[
+        (
+            "main.rakit",
+            include_str!("../examples/telemetry/main.rakit"),
+        ),
+        (
+            "sensors/scale.rakit",
+            include_str!("../examples/telemetry/sensors/scale.rakit"),
+        ),
+    ]);
+    compile_file(dir.0.join("app/main.rakit")).unwrap();
+    run(&dir, "Channel\n3\nMillivolts\n1652\n");
+}
+
+#[test]
+fn builtin_modules_handle_signed_extremes_rotation_counts_and_non_letters() {
+    let source = "
+        import std.math as m
+        import std.bits
+        import std.ascii as bytes
+        import std.io as out
+        const MAX: u64 = 0xFFFFFFFFFFFFFFFF
+        fn main() -> i32 {
+            out.println(m.magnitude(-2147483648))
+            out.println(m.clamp(17, 10, -5))
+            out.println(m.gcd(0, 0))
+            out.println(m.gcd(MAX, 255))
+            out.println(bits.count_ones(MAX))
+            out.println(bits.is_power_of_two(0))
+            out.println(bits.is_power_of_two(1 << 63))
+            out.println(bits.rotate_left(1, bits.WIDTH + 1))
+            out.println(bits.rotate_right(1, 1))
+            out.println(bits.rotate_right(MAX, bits.WIDTH))
+            out.println(bytes.to_lower(0x41))
+            out.println(bytes.to_upper(0x7a))
+            out.println(bytes.to_upper(0xff))
+            out.println(bytes.is_alpha(bytes.SPACE))
+            io.println(bytes.is_digit(0x39))
+            return 0
+        }
+    ";
+    compile(source).unwrap();
+    native::expect_program(source, 0,
+        "2147483648\n10\n0\n255\n64\nfalse\ntrue\n2\n9223372036854775808\n18446744073709551615\n97\n90\n255\nfalse\ntrue\n");
+}
+
+#[test]
+fn qualified_names_require_visible_exports() {
+    let hidden = "struct Secret { n: i32 } const N: i32 = 9 fn read() -> i32 { return N }";
+    for (expr, reason) in [
+        ("data.read()", "no public function 'read'"),
+        ("data.N", "no public constant 'N'"),
+        ("size_of(data.Secret)", "unknown struct type 'data.Secret'"),
+        (
+            "data.Secret { n: 2 }.n",
+            "unknown struct type 'data.Secret'",
+        ),
+    ] {
+        let main = format!("import hidden as data fn main() -> i32 {{ return {expr} }}");
+        check_error(&[("main.rakit", &main), ("hidden.rakit", hidden)], reason);
+    }
+    check_error(
+        &[
+            ("main.rakit", "import hidden fn main() -> i32 { return 0 }"),
+            (
+                "hidden.rakit",
+                "struct Item { n: i32 } pub fn get(x: &Item) -> i32 { return x.n }",
+            ),
+        ],
+        "a public signature cannot expose a private struct",
+    );
+}
+
+#[test]
+fn imported_modules_cannot_capture_entry_names_or_supply_the_entry_point() {
+    check_error(
+        &[
+            (
+                "main.rakit",
+                "import child const N: i32 = 4 fn main() -> i32 { return child.read() }",
+            ),
+            ("child.rakit", "pub fn read() -> i32 { return N }"),
+        ],
+        "child.N",
+    );
+    check_error(
+        &[
+            ("main.rakit", "import child"),
+            ("child.rakit", "pub fn main() -> i32 { return 0 }"),
+        ],
+        "missing entry point",
+    );
+}
+
+#[test]
+fn import_headers_and_aliases_are_checked_before_lowering() {
+    for (source, reason) in [
+        (
+            "import std.bits import std.bits as other",
+            "duplicate import",
+        ),
+        (
+            "import std.bits import std.math as bits",
+            "duplicate module alias",
+        ),
+        ("import std.bits as add", "conflicts with a built-in"),
+        ("import std.bits as io", "conflicts with a built-in"),
+        ("import std.missing", "unknown standard module"),
+        ("import ..outside", "expected a module name"),
+        (
+            "fn main() -> i32 { return 0 } import std.io",
+            "imports must precede",
+        ),
+        (
+            "import std.bits const bits: u8 = 1",
+            "conflicts with a module alias",
+        ),
+        (
+            "import std.io as log fn main() -> i32 { let log = 1 return log }",
+            "conflicts with a module alias",
+        ),
+        (
+            "import std.math fn f(math: i32) -> i32 { return math }",
+            "conflicts with a module alias",
+        ),
+        (
+            "import std.bits fn main() -> i32 { return bits.INDEX_MASK as i32 }",
+            "no public constant",
+        ),
+        ("import local", "use compile_file"),
+    ] {
+        let error = compile(source).unwrap_err();
+        assert!(error.message.contains(reason), "{source}: {error}");
+        assert!(error.span.end <= source.len());
+    }
+}
+
+#[test]
+fn missing_modules_and_cycles_point_at_the_import() {
+    let main = ("main.rakit", "import a fn main() -> i32 { return 0 }");
+    check_error(&[main], "main.rakit:1:1: error: cannot import 'a'");
+    check_error(
+        &[main, ("a.rakit", "import main")],
+        "cannot import the entry file",
+    );
+    check_error(
+        &[main, ("a.rakit", "import b"), ("b.rakit", "\nimport a")],
+        "b.rakit:2:1: error: import cycle: a -> b -> a",
+    );
+}
+
+#[test]
+fn imported_errors_use_original_byte_offsets_including_eof() {
+    for (source, expected) in [
+        (
+            "// UTF-8 π\npub fn f() -> i32 {\n    return true\n}",
+            "lib.rakit:3:12: error: expected i32, found bool",
+        ),
+        (
+            "import std.bits\nconst N: u8 = 256",
+            "lib.rakit:2:15: error:",
+        ),
+        ("fn bad() -> i32 {\n", "lib.rakit:2:1: error:"),
+        ("// tests\nπ", "lib.rakit:2:1: error:"),
+    ] {
+        check_error(
+            &[
+                ("main.rakit", "import lib fn main() -> i32 { return 0 }"),
+                ("lib.rakit", source),
+            ],
+            expected,
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn imports_cannot_follow_symlinks_outside_the_entry_directory() {
+    let dir = project(&[("main.rakit", "import data fn main() -> i32 { return 0 }")]);
+    fs::write(dir.0.join("private.rakit"), "").unwrap();
+    std::os::unix::fs::symlink("../private.rakit", dir.0.join("app/data.rakit")).unwrap();
+    let error = compile_file(dir.0.join("app/main.rakit")).unwrap_err();
+    assert!(error.contains("outside the entry directory"), "{error}");
+}
+
+#[test]
+fn layout_queries_and_ordinary_functions_accept_their_own_arguments() {
+    let program = "
+        import std.bits
+        import std.math as m
+        struct Sample { byte: u8 }
+        fn main() -> i32 {
+            io.println(size_of(Sample))
+            io.println(size_of(bits.WIDTH))
+            io.println(align_of(m.min(3, 4)))
+            io.println(offset_of(m.max(3, 4), 2))
+            return 0
+        }
+        fn size_of(x: u64) -> u64 { return x }
+        fn align_of(x: i32) -> i32 { return x }
+        fn offset_of(x: i32, y: i32) -> i32 { return x - y }
+    ";
+    compile(program).unwrap();
+    native::expect_program(program, 0, "1\n64\n3\n2\n");
+}
+
+#[test]
+fn import_depth_includes_cached_dependencies_in_either_order() {
+    let dir = project(&[("d64.rakit", "")]);
+    for i in 1..64 {
+        fs::write(
+            dir.0.join(format!("app/d{i}.rakit")),
+            format!("import d{}", i + 1),
+        )
+        .unwrap();
+    }
+    let path = dir.0.join("app/main.rakit");
+    for imports in ["import d2", "import d1 import d2", "import d2 import d1"] {
+        fs::write(&path, format!("{imports} fn main() -> i32 {{ return 0 }}")).unwrap();
+        let result = compile_file(&path);
+        if imports == "import d2" {
+            result.unwrap();
+        } else {
+            assert!(result
+                .unwrap_err()
+                .contains("import nesting exceeds 64 modules"));
+        }
+    }
+}

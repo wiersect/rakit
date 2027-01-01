@@ -64,6 +64,10 @@ rakit_shift:
     mov edi, 105
     jmp rakit_exit
 
+rakit_cast:
+    mov edi, 106
+    jmp rakit_exit
+
 rakit_div_zero:
     mov edi, 102
 
@@ -152,6 +156,53 @@ fn copy_scalar(out: &mut String, ty: Type, src: usize, dst: usize) {
     .unwrap();
 }
 
+/// Expand a scalar to its signed or unsigned 64-bit representation in RAX.
+fn load_extended(out: &mut String, ty: Type, offset: usize) {
+    let load = match (ty.bytes(), ty.signed()) {
+        (1, true) => "movsx rax, byte",
+        (1, false) => "movzx eax, byte",
+        (2, true) => "movsx rax, word",
+        (2, false) => "movzx eax, word",
+        (4, true) => "movsxd rax,",
+        (4, false) => "mov eax,",
+        (8, _) => "mov rax,",
+        _ => unreachable!(),
+    };
+    writeln!(out, "    {load} [rbp - {offset}]").unwrap();
+}
+
+fn cast(out: &mut String, from: Type, src: usize, to: Type, dst: usize) {
+    load_extended(out, from, src);
+    let result = accumulator(to);
+    if from.bytes() > to.bytes() {
+        if from.signed() && to.signed() {
+            // Signed narrowing is exact if sign extension recovers the input.
+            let extend = if to.bytes() == 4 { "movsxd" } else { "movsx" };
+            writeln!(
+                out,
+                "    {extend} rcx, {result}\n    cmp rax, rcx\n    jne rakit_cast"
+            )
+            .unwrap();
+        } else {
+            // The valid interval starts at zero and ends at most at u32::MAX.
+            // Unsigned comparison also rejects negative source values.
+            let bits = to.bytes() * 8 - usize::from(to.signed());
+            let max = (1u64 << bits) - 1;
+            writeln!(
+                out,
+                "    mov ecx, {max}\n    cmp rax, rcx\n    ja rakit_cast"
+            )
+            .unwrap();
+        }
+    } else if from.signed() != to.signed() && (from.signed() || from.bytes() == to.bytes()) {
+        // Reject negative inputs to unsigned types and high-bit unsigned
+        // inputs to a signed destination of the same width.
+        let input = accumulator(from);
+        writeln!(out, "    test {input}, {input}\n    js rakit_cast").unwrap();
+    }
+    writeln!(out, "    mov [rbp - {dst}], {result}").unwrap();
+}
+
 fn emit_function(
     out: &mut String,
     f: &Function,
@@ -177,6 +228,7 @@ fn emit_function(
         match *inst {
             Inst::Const(dst, bits) => constant(out, f.slots[dst], offset(dst), bits),
             Inst::Copy(dst, src) => copy_scalar(out, f.slots[src], offset(src), offset(dst)),
+            Inst::Cast(dst, src) => cast(out, f.slots[src], offset(src), f.slots[dst], offset(dst)),
             Inst::InitArray(dst, ref values) => {
                 let stride = f.slots[dst].element().unwrap().bytes();
                 for (i, &src) in values.iter().enumerate() {
@@ -262,10 +314,12 @@ fn emit_function(
             }
             Inst::JumpIfFalse(cond, label) => {
                 writeln!(out, "    cmp dword [rbp - {}], 0", offset(cond)).unwrap();
-                writeln!(out, "    je .block{label}").unwrap();
+                writeln!(out, "    je .block${label}").unwrap();
             }
-            Inst::Jump(label) => writeln!(out, "    jmp .block{label}").unwrap(),
-            Inst::Mark(label) => writeln!(out, ".block{label}:").unwrap(),
+            // A dollar sign keeps local labels distinct from qualified names
+            // such as math.block0 when NASM appends them to the function name.
+            Inst::Jump(label) => writeln!(out, "    jmp .block${label}").unwrap(),
+            Inst::Mark(label) => writeln!(out, ".block${label}:").unwrap(),
         }
     }
 }
@@ -348,6 +402,7 @@ mod tests {
         };
         let layout = |packed| {
             Layout::new(&StructDef {
+                public: false,
                 name: name("Record"),
                 packed,
                 fields: vec![(name("tag"), Scalar::U8), (name("bits"), Scalar::U64)],
