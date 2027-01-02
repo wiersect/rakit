@@ -44,6 +44,12 @@ pub fn dependencies_file(path: impl AsRef<std::path::Path>) -> Result<String, St
     modules::dependencies(path.as_ref())
 }
 
+/// List declarations in every local module, followed by the entry file.
+/// Names use their defining module path. Byte offsets are local to each file.
+pub fn symbols_file(path: impl AsRef<std::path::Path>) -> Result<String, String> {
+    modules::symbols(path.as_ref())
+}
+
 /// List top-level declarations in source order after parsing and resolving
 /// imports. A library file can be inspected without defining a main function.
 pub fn outline_file(path: impl AsRef<std::path::Path>) -> Result<String, String> {

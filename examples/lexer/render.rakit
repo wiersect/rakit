@@ -27,6 +27,8 @@ fn label(src: &[u8], tokens: &[scan.Token; 8192], id: i32, node: &tree.Node) -> 
     if kind == tree.LITERAL {
         if tokens[id].kind == scan.INTEGER {
             io.write("integer ")
+        } else if tokens[id].kind == scan.BYTE {
+            io.write("byte ")
         } else if tokens[id].kind == scan.TEXT {
             io.write("text ")
         } else {

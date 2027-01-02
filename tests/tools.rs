@@ -162,3 +162,71 @@ fn frequency_counts_are_sorted_and_survive_chunk_boundaries() {
     assert!(output.status.success() && output.stderr.is_empty());
     assert_eq!(output.stdout, expected.as_bytes());
 }
+
+#[test]
+fn hex_round_trips_binary_input_with_one_trailing_newline_on_encode() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("hex");
+    let bytes: Vec<u8> = (0..=255).cycle().take(65537).collect();
+    for n in [0, 1, 4095, 4096, 4097, bytes.len()] {
+        let mut expected = String::new();
+        for byte in &bytes[..n] {
+            write!(expected, "{byte:02X}").unwrap();
+        }
+        expected.push('\n');
+        let encoded = run(&dir, &[], &bytes[..n]);
+        assert!(encoded.status.success() && encoded.stderr.is_empty());
+        assert_eq!(encoded.stdout, expected.as_bytes());
+        let decoded = run(&dir, &["-d"], &encoded.stdout);
+        assert!(decoded.status.success() && decoded.stderr.is_empty());
+        assert_eq!(decoded.stdout, bytes[..n]);
+    }
+}
+
+#[test]
+fn hex_decoder_carries_a_digit_across_reads_and_ascii_whitespace() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("hex");
+    let mut data = vec![b' '; 4095];
+    data.extend_from_slice(b"aBf\t \r\n\x0b\x0cF 0");
+    data.extend_from_slice(&[b' '; 4096]);
+    data.extend_from_slice(b"0CaFe");
+    for (input, expected) in [
+        (data.as_slice(), &b"\xab\xff\x00\xca\xfe"[..]),
+        (b" \t\n", b""),
+        (b"", b""),
+    ] {
+        let output = run(&dir, &["-d"], input);
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(output.stdout, expected);
+    }
+}
+
+#[test]
+fn hex_preserves_complete_pairs_before_an_error_and_rejects_extra_flags() {
+    if !native::can_run_native() {
+        return;
+    }
+    let dir = build("hex");
+    for bad in ["Z", "0x", "1G", ":", "/", "\0", "_", "é"] {
+        let input = format!("4100{bad}42");
+        let output = run(&dir, &["-d"], input.as_bytes());
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"A\0");
+        assert_eq!(output.stderr, b"Invalid hex digit\n");
+    }
+    let odd = run(&dir, &["-d"], b"fF 1\n");
+    assert_eq!(odd.status.code(), Some(1));
+    assert_eq!(odd.stdout, b"\xff");
+    assert_eq!(odd.stderr, b"Incomplete hex pair\n");
+    for args in [&["-x"][..], &["-d", "-d"], &["-d", "file"]] {
+        let usage = run(&dir, args, b"41");
+        assert_eq!(usage.status.code(), Some(2));
+        assert!(usage.stdout.is_empty());
+        assert_eq!(usage.stderr, b"Usage: hex [-d]\n");
+    }
+}

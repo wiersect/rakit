@@ -1,5 +1,5 @@
-pub const LF: u8 = 10
-pub const SPACE: u8 = 32
+pub const LF: u8 = b'\n'
+pub const SPACE: u8 = b' '
 const CASE_BIT: u8 = 0x20
 
 fn between(byte: u8, low: u8, high: u8) -> bool {
@@ -8,11 +8,11 @@ fn between(byte: u8, low: u8, high: u8) -> bool {
 }
 
 pub fn is_digit(byte: u8) -> bool {
-    return between(byte, 0x30, 0x39)
+    return between(byte, b'0', b'9')
 }
 
 pub fn is_alpha(byte: u8) -> bool {
-    return between(byte | CASE_BIT, 0x61, 0x7A)
+    return between(byte | CASE_BIT, b'a', b'z')
 }
 
 pub fn to_lower(byte: u8) -> u8 {
@@ -28,7 +28,7 @@ pub fn to_upper(byte: u8) -> u8 {
 // Space, horizontal tab, line feed, vertical tab, form feed and carriage return.
 pub fn is_space(byte: u8) -> bool {
     if byte == SPACE { return true }
-    return between(byte, 9, 13)
+    return between(byte, b'\t', b'\r')
 }
 
 // Parse one or more decimal digits. Leave the destination untouched on failure.
@@ -39,7 +39,7 @@ pub fn parse_u32(text: &[u8], result: &mut u32) -> bool {
     while i < text.len {
         let byte = text[i]
         if !is_digit(byte) { return false }
-        value = value * 10 + ((byte - 0x30) as u64)
+        value = value * 10 + ((byte - b'0') as u64)
         if value > 0xFFFFFFFF { return false }
         i = i + 1
     }

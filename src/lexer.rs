@@ -4,6 +4,7 @@ use crate::diagnostic::{Diagnostic, Span};
 pub(super) enum Kind {
     Name,
     Text,
+    Byte(u8),
     Integer,
     Keyword,
     Symbol,
@@ -17,6 +18,43 @@ pub(super) struct Token<'s> {
     pub span: Span,
 }
 
+// The caller has matched the b' prefix. Keep the decoded byte alongside
+// the original spelling so token and tree listings preserve escapes.
+fn byte_literal(bytes: &[u8], start: usize) -> Result<(u8, usize), Diagnostic> {
+    let error = |message| Diagnostic::new(Span::new(start, start + 2), message);
+    let body = &bytes[start + 2..];
+    let (value, width) = match body {
+        [b'\\', b'x', ..] => {
+            let digit = |i: usize| {
+                body.get(i)
+                    .and_then(|&b| char::from(b).to_digit(16))
+                    .ok_or_else(|| error("expected two hexadecimal digits in byte literal"))
+            };
+            (((digit(2)? << 4) | digit(3)?) as u8, 4)
+        }
+        [b'\\', escape, ..] => {
+            let value = match escape {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'0' => 0,
+                b'\\' | b'\'' | b'"' => *escape,
+                _ => return Err(error("invalid escape in byte literal")),
+            };
+            (value, 2)
+        }
+        [b'\'', ..] => return Err(error("empty byte literal")),
+        [] | [b'\\'] => return Err(error("unterminated byte literal")),
+        [b @ b' '..=b'~', ..] => (*b, 1),
+        _ => return Err(error("use printable ASCII or an escape in a byte literal")),
+    };
+    match body.get(width) {
+        Some(b'\'') => Ok((value, start + 2 + width + 1)),
+        None | Some(b'\n' | b'\r') => Err(error("unterminated byte literal")),
+        _ => Err(error("a byte literal must contain exactly one byte")),
+    }
+}
+
 pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
     let mut tokens = Vec::new();
     let bytes = source.as_bytes();
@@ -26,6 +64,11 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
         i += 1;
         let kind = match byte {
             b if b.is_ascii_whitespace() => continue,
+            b'b' if bytes.get(i) == Some(&b'\'') => {
+                let (value, end) = byte_literal(bytes, start)?;
+                i = end;
+                Kind::Byte(value)
+            }
             b'"' => {
                 let mut terminated = false;
                 while i < bytes.len() {
@@ -155,6 +198,7 @@ pub fn token_listing(source: &str) -> Result<String, Diagnostic> {
         let label = match token.kind {
             Kind::Name => "name",
             Kind::Text => "text",
+            Kind::Byte(_) => "byte",
             Kind::Integer => "integer",
             Kind::Keyword => "keyword",
             Kind::Symbol => "symbol",
@@ -180,6 +224,15 @@ mod tests {
         assert_eq!(tokens[0].kind, Kind::Keyword);
         assert!(tokens[1..4].iter().all(|t| t.kind == Kind::Name));
         assert_eq!(tokens[4].kind, Kind::Text);
+    }
+
+    #[test]
+    fn byte_literals_keep_punctuation_separate_from_ranges_and_comments() {
+        let tokens = lex(r"b'.'..b'/'// trailing comment").unwrap();
+        let kinds: Vec<_> = tokens.iter().map(|t| t.kind).collect();
+        use Kind::*;
+        assert_eq!(kinds, [Byte(b'.'), Symbol, Byte(b'/'), Eof]);
+        assert_eq!(tokens[1].text, "..");
     }
 
     #[test]

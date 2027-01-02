@@ -272,6 +272,7 @@ pub enum ExprKind {
     Borrow(bool, Box<Expr>),
     Deref(Box<Expr>),
     Text(String),
+    Byte(u8),
     Int(u64),
     Bool(bool),
     Var(String),

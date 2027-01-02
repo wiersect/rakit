@@ -13,12 +13,13 @@ pub const KEYWORD: u8 = 2
 pub const INTEGER: u8 = 3
 pub const TEXT: u8 = 4
 pub const SYMBOL: u8 = 5
+pub const BYTE: u8 = 6
 
 pub const INVALID: i32 = -1
 pub const FULL: i32 = -2
 
 fn starts_name(b: u8) -> bool {
-    return b == 95 || ascii.is_alpha(b) // underscore or letter
+    return b == b'_' || ascii.is_alpha(b)
 }
 
 fn word_kind(word: &[u8]) -> u8 {
@@ -33,13 +34,17 @@ fn word_kind(word: &[u8]) -> u8 {
     return NAME
 }
 
+fn hex_digit(b: u8) -> bool {
+    return ascii.is_digit(b) || bytes.find("abcdefABCDEF", b) >= 0
+}
+
 fn number_end(src: &[u8], start: i32) -> i32 {
     var i = start + 1
-    let hex = src[start] == 48 && i < src.len && ascii.to_lower(src[i]) == 120 // x
+    let hex = src[start] == b'0' && i < src.len && ascii.to_lower(src[i]) == b'x'
     if hex {
         i += 1
         let first = i
-        while i < src.len && (ascii.is_digit(src[i]) || bytes.find("abcdefABCDEF", src[i]) >= 0) {
+        while i < src.len && hex_digit(src[i]) {
             i += 1
         }
         if i == first { return INVALID }
@@ -52,13 +57,38 @@ fn number_end(src: &[u8], start: i32) -> i32 {
     return i
 }
 
+// The prefix has already matched. Consume exactly one printable ASCII
+// byte or escape and require the closing quote immediately after it.
+fn byte_end(src: &[u8], start: i32) -> i32 {
+    var i = start + 2
+    if i == src.len { return INVALID }
+    let b = src[i]
+    i += 1
+    if b == b'\\' {
+        if i == src.len { return INVALID }
+        if src[i] == b'x' {
+            if i + 2 >= src.len || !hex_digit(src[i + 1]) || !hex_digit(src[i + 2]) {
+                return INVALID
+            }
+            i += 3
+        } else {
+            if bytes.find("\\'\"ntr0", src[i]) < 0 { return INVALID }
+            i += 1
+        }
+    } else if b < b' ' || b > b'~' || b == b'\'' {
+        return INVALID
+    }
+    if i == src.len || src[i] != b'\'' { return INVALID }
+    return i + 1
+}
+
 fn text_end(src: &[u8], start: i32, error: &mut i32) -> i32 {
     var i = start + 1
     while i < src.len {
         let b = src[i]
-        if b == 34 { return i + 1 } // closing quote
-        if b == ascii.LF || b == 13 { break }
-        if b == 92 {
+        if b == b'"' { return i + 1 }
+        if b == ascii.LF || b == b'\r' { break }
+        if b == b'\\' {
             // An invalid escape points at the backslash.
             i += 1
             if i == src.len || bytes.find("\\\"ntr0", src[i]) < 0 {
@@ -79,12 +109,12 @@ fn symbol_end(src: &[u8], start: i32) -> i32 {
     if i == src.len { return i }
     let second = src[i]
     if second == first && bytes.find("<>.&|", first) >= 0 {
-        if bytes.find("<>", first) >= 0 && i + 1 < src.len && src[i + 1] == 61 {
+        if bytes.find("<>", first) >= 0 && i + 1 < src.len && src[i + 1] == b'=' {
             return i + 2
         }
         return i + 1
     }
-    if second == 61 && bytes.find("!=<>+-*/%&|^", first) >= 0 { return i + 1 }
+    if second == b'=' && bytes.find("!=<>+-*/%&|^", first) >= 0 { return i + 1 }
     if bytes.equal(&src[start..i + 1], "->") { return i + 1 }
     return i
 }
@@ -98,14 +128,17 @@ pub fn tokenize(src: &[u8], tokens: &mut [Token], error: &mut i32) -> i32 {
         let start = i
         i += 1
         // Rakit excludes vertical tab from its whitespace.
-        if ascii.is_space(b) && b != 11 { continue }
-        if b == 47 && i < src.len && src[i] == 47 {
+        if ascii.is_space(b) && b != b'\x0b' { continue }
+        if b == b'/' && i < src.len && src[i] == b'/' {
             while i < src.len && src[i] != ascii.LF { i += 1 }
             continue
         }
 
         var kind = SYMBOL
-        if starts_name(b) {
+        if b == b'b' && i < src.len && src[i] == b'\'' {
+            i = byte_end(src, start)
+            kind = BYTE
+        } else if starts_name(b) {
             while i < src.len && (starts_name(src[i]) || ascii.is_digit(src[i])) {
                 i += 1
             }
@@ -113,7 +146,7 @@ pub fn tokenize(src: &[u8], tokens: &mut [Token], error: &mut i32) -> i32 {
         } else if ascii.is_digit(b) {
             i = number_end(src, start)
             kind = INTEGER
-        } else if b == 34 {
+        } else if b == b'"' {
             i = text_end(src, start, error)
             if i == INVALID { return INVALID }
             kind = TEXT

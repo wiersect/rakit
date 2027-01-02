@@ -160,6 +160,7 @@ impl<'a> Evaluator<'a> {
     fn hint(&self, expr: &Expr) -> Option<Type> {
         match &expr.kind {
             ExprKind::Var(name) => Some(self.values[name].ty),
+            ExprKind::Byte(_) => Some(Type::U8),
             ExprKind::Cast(_, ty) => Some(*ty),
             ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf(..) => Some(Type::I32),
             ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) | ExprKind::Logical(..) => {
@@ -178,6 +179,7 @@ impl<'a> Evaluator<'a> {
         let value = match &expr.kind {
             ExprKind::Var(name) => self.values[name],
             ExprKind::Bool(b) => Value::boolean(*b),
+            ExprKind::Byte(byte) => Value::new(Type::U8, u64::from(*byte)),
             ExprKind::Int(n) => Value::literal(integer.unwrap_or(Type::I32), i128::from(*n), span)?,
             ExprKind::SizeOf(id) => Value::new(Type::I32, self.layouts[*id].size as u64),
             ExprKind::AlignOf(id) => Value::new(Type::I32, self.layouts[*id].align as u64),

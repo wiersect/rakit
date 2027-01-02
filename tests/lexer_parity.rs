@@ -4,7 +4,7 @@ mod common;
 pub mod native;
 
 use common::TempDir;
-use rakitc::{ast_file, dependencies_file, outline_file, token_listing};
+use rakitc::{ast_file, dependencies_file, outline_file, symbols_file, token_listing};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -60,32 +60,40 @@ impl Example {
     }
 }
 
-fn compare_tree(scanner: &Example, outline: &Example, ast: &Example, deps: &Example, root: &Path) {
+fn compare_tree(
+    scanner: &Example,
+    outline: &Example,
+    ast: &Example,
+    deps: &Example,
+    symbols: &Example,
+    root: &Path,
+) {
     for entry in fs::read_dir(root).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            compare_tree(scanner, outline, ast, deps, &path);
+            compare_tree(scanner, outline, ast, deps, symbols, &path);
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rakit") {
             let source = fs::read_to_string(&path).unwrap();
             let name = path.to_string_lossy();
             scanner.compare(&name, &source);
             outline.expect(&name, &source, &outline_file(&path).unwrap());
             ast.expect(&name, &source, &ast_file(&path).unwrap());
-            let result = Command::new(deps.dir.0.join("program"))
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success() && result.stderr.is_empty(),
-                "{name}: {result:?}"
-            );
-            assert_eq!(
-                result.stdout,
-                dependencies_file(&path).unwrap().as_bytes(),
-                "{name}"
-            );
+            for (tool, expected) in [
+                (deps, dependencies_file(&path).unwrap()),
+                (symbols, symbols_file(&path).unwrap()),
+            ] {
+                let result = Command::new(tool.dir.0.join("program"))
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success() && result.stderr.is_empty(),
+                    "{name}: {result:?}"
+                );
+                assert_eq!(result.stdout, expected.as_bytes(), "{name}");
+            }
         }
     }
 }
@@ -99,8 +107,16 @@ fn scan_and_parse_all_examples_including_the_tools_and_standard_modules() {
     let outline = Example::build("examples/lexer/outline.rakit");
     let ast = Example::build("examples/lexer/ast.rakit");
     let deps = Example::build("examples/lexer/deps.rakit");
-    compare_tree(&scanner, &outline, &ast, &deps, Path::new("examples"));
-    compare_tree(&scanner, &outline, &ast, &deps, Path::new("std"));
+    let symbols = Example::build("examples/lexer/symbols.rakit");
+    compare_tree(
+        &scanner,
+        &outline,
+        &ast,
+        &deps,
+        &symbols,
+        Path::new("examples"),
+    );
+    compare_tree(&scanner, &outline, &ast, &deps, &symbols, Path::new("std"));
 }
 
 #[test]
@@ -113,6 +129,7 @@ fn match_each_token_kind_and_lexical_error_offset() {
         "",
         "import pub const as fn struct let var mut defer return if else while for in break continue",
         "true false bool i8 u8 i16 u16 i32 u32 i64 u64 defer2 packed _i8 IF _ a_42",
+        r#"b'A' b' ' b'\n' b'\\' b'\'' b'\"' b'\xAf' b'\0' b'.'..b'/'// b''"#,
         "0X09abcDEF 0x1..0X02 -42 00 18446744073709551616000000",
         "< > = ! + - * / % ( ) { } : , . ; [ ] & | ^ ~ << >> .. -> != == <= >= && || &&& |||",
         "+= -= *= /= %= &= |= ^= <<= >>= &&= ||= <<== /= // +=\n >> = << <",
@@ -123,6 +140,14 @@ fn match_each_token_kind_and_lexical_error_offset() {
         scanner.compare(src, src);
     }
     for src in [
+        "x b''",
+        "b'Ω'",
+        "b'ab'",
+        r"b'\x0'",
+        r"b'\xGG'",
+        "x b'\\",
+        "b'\t'",
+        "b 'a'",
         "0x",
         "x=0Xg",
         "0x1Z",
@@ -220,6 +245,7 @@ fn parse_standalone_modules_and_reject_malformed_bodies_before_printing() {
         ("fn f(a: &[u8; 65537]) -> i32 {}", 14),
         ("fn f() -> i32 { defer x = 1 }", 24),
         ("fn f() -> i32 { let a = [1; 0] }", 28),
+        ("fn f() -> i32 { let a = [1; b'2'] }", 28),
         ("// λ\nfn f() -> i32 { return ) }", 29),
         ("import foo as\n", 14),
         ("pub packed struct A {}", 21),
@@ -293,6 +319,7 @@ fn retained_tree_matches_grouping_updates_slices_and_raw_spellings() {
     for src in [
         "",
         "import std.math",
+        r"const A: u8 = b'\x4a' fn bytes() -> u8 { let b = [b'\'', b'\\', b'\0'] return b[0] }",
         "fn loops(xs: &[u8]) -> i32 {
             var sum = 0
             for i in 1 + 1..xs.len - 1 {

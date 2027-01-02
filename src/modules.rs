@@ -60,6 +60,14 @@ impl Sources {
 }
 
 #[derive(Default)]
+enum Listing {
+    #[default]
+    None,
+    Dependencies,
+    Symbols,
+}
+
+#[derive(Default)]
 struct Loader {
     root: Option<PathBuf>,
     entry: Option<PathBuf>,
@@ -67,7 +75,8 @@ struct Loader {
     stack: Vec<String>,
     loaded: HashMap<String, Exports>,
     program: Module,
-    dependencies: Option<String>,
+    listing: Listing,
+    output: String,
 }
 
 pub fn memory(source: &str) -> Result<Program> {
@@ -77,27 +86,26 @@ pub fn memory(source: &str) -> Result<Program> {
 }
 
 pub fn file(path: &Path) -> std::result::Result<Program, String> {
-    let loader = load_file(path)?;
+    let loader = load_file(path, Listing::None)?;
     crate::compile_module(&loader.program).map_err(|error| loader.sources.render(error))
 }
 
-fn load_file(path: &Path) -> std::result::Result<Loader, String> {
-    load_entry(path, None)
-}
-
 pub fn dependencies(path: &Path) -> std::result::Result<String, String> {
-    let loader = load_entry(path, Some(String::new()))?;
-    Ok(loader.dependencies.unwrap())
+    Ok(load_file(path, Listing::Dependencies)?.output)
 }
 
-fn load_entry(path: &Path, dependencies: Option<String>) -> std::result::Result<Loader, String> {
+pub fn symbols(path: &Path) -> std::result::Result<String, String> {
+    Ok(load_file(path, Listing::Symbols)?.output)
+}
+
+fn load_file(path: &Path, listing: Listing) -> std::result::Result<Loader, String> {
     let read_error = |e| format!("error: cannot read '{}': {e}", path.display());
     let source = std::fs::read_to_string(path).map_err(read_error)?;
     let entry = path.canonicalize().map_err(read_error)?;
     let mut loader = Loader {
         root: entry.parent().map(Path::to_path_buf),
         entry: Some(entry),
-        dependencies,
+        listing,
         ..Loader::default()
     };
     loader
@@ -107,7 +115,7 @@ fn load_entry(path: &Path, dependencies: Option<String>) -> std::result::Result<
 }
 
 pub fn outline(path: &Path) -> std::result::Result<String, String> {
-    let loader = load_file(path)?;
+    let loader = load_file(path, Listing::None)?;
     Ok(tree::outline(
         &loader.program,
         loader.sources.0[0].text.len(),
@@ -115,7 +123,7 @@ pub fn outline(path: &Path) -> std::result::Result<String, String> {
 }
 
 pub fn ast(path: &Path) -> std::result::Result<String, String> {
-    let loader = load_file(path)?;
+    let loader = load_file(path, Listing::None)?;
     let source = &loader.sources.0[0].text;
     let tokens = lexer::lex(source).map_err(|error| loader.sources.render(error))?;
     Ok(tree::render(&loader.program, source.len(), &tokens))
@@ -231,20 +239,26 @@ impl Loader {
         let mut module = parser::parse_tokens(tokens, offset, &external, &aliases)?;
         let mut exports = resolve::qualify(&mut module, name, offset, dependencies)?;
         exports.depth = depth;
+        // Cached modules skip this step. Finish each listing before merging
+        // declarations, while all spans belong to a single source file.
+        match self.listing {
+            Listing::Dependencies if !name.is_empty() => {
+                if name.starts_with("std.") {
+                    self.output.push_str(name);
+                } else {
+                    self.output.push_str(&name.replace('.', "/"));
+                    self.output.push_str(".rakit");
+                }
+                self.output.push('\n');
+            }
+            Listing::Symbols if !name.starts_with("std.") => {
+                tree::write_outline(&mut self.output, &module, base + text.len(), base);
+            }
+            _ => {}
+        }
         self.program.structs.append(&mut module.structs);
         self.program.constants.append(&mut module.constants);
         self.program.functions.append(&mut module.functions);
-        // A module finishes after its imports. Cached visits never reach
-        // this point, so shared dependencies appear exactly once.
-        if let Some(list) = &mut self.dependencies {
-            if name.starts_with("std.") {
-                list.push_str(name);
-                list.push('\n');
-            } else if !name.is_empty() {
-                list.push_str(&name.replace('.', "/"));
-                list.push_str(".rakit\n");
-            }
-        }
         self.loaded.insert(name.to_owned(), exports);
         self.stack.pop();
         Ok(())

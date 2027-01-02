@@ -130,7 +130,7 @@ fn prefix(k: &[u8], p: &mut Cursor, nodes: &mut [tree.Node; 8193], depth: i32) -
     if tag == t.END { return false }
     p.pos += 1
     p.height = 1
-    if tag == t.BOOL || tag == t.TEXT || tag == t.NUMBER || tag == t.LENGTH {
+    if tag == t.BOOL || tag == t.TEXT || tag == t.BYTE || tag == t.NUMBER || tag == t.LENGTH {
         p.root = tree.start(nodes, start, tree.LITERAL, p.pos)
         return true
     }

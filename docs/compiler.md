@@ -1,12 +1,13 @@
-# Inside rakitc 0.0.11
+# Inside rakitc 0.0.12
 
 The Rust bootstrap compiler builds a Rakit entry file and its imports into
-one Linux x86-64 program. The [library](../src/lib.rs) exposes six entry points.
+one Linux x86-64 program. The [library](../src/lib.rs) exposes seven entry points.
 
 | Entry point | Imports | Result |
 | --- | --- | --- |
 | `token_listing(&str)` | None | A text listing of tokens or a `Diagnostic` |
 | `dependencies_file(path)` | Standard and local modules | A dependency listing in load order or an error string |
+| `symbols_file(path)` | Standard and local modules | A qualified declaration listing for the local project or an error string |
 | `outline_file(path)` | Standard and local modules | A source-ordered declaration listing or an error string |
 | `ast_file(path)` | Standard and local modules | An indented syntax tree for the entry file or an error string |
 | `compile(&str)` | Embedded standard modules | A checked `Program` or a `Diagnostic` |
@@ -123,11 +124,12 @@ produces a byte offset on standard error and no partial tree.
 
 The parser retains import nodes at the start of the module. The standalone
 outline and AST tools skip these nodes and read only the entry source.
-The dependency tool uses their token ranges to recover paths and aliases.
-All three tools leave name resolution, duplicate declarations, literal
-widths, call signatures and type rules to the bootstrap compiler. The
+The project tools use their token ranges to recover paths and aliases.
+The symbol tool also checks references to local exports. All tools
+leave type checking and borrowing to the bootstrap compiler. The
 [comparison tests](../tests/lexer_parity.rs) check token listings, declaration
-outlines, syntax trees and dependencies for every example and standard module.
+outlines, syntax trees, dependencies and symbols for every example and
+standard module.
 
 ## List module dependencies
 
@@ -142,7 +144,8 @@ needs neither a `main` function nor a native toolchain. Type and borrow
 checks run separately with `--check`.
 
 The [Rakit dependency tool](../examples/lexer/deps.rakit) takes an entry
-path on the command line. It opens the parent directory once, then looks
+path on the command line. Its [project loader](../examples/lexer/project.rakit)
+opens the parent directory once, then looks
 up the entry filename and each component of an import with `fs.open_child`.
 This rejects symbolic links below the entry directory. The Rust loader
 allows links whose targets stay inside the entry directory.
@@ -169,6 +172,47 @@ The tool exits with 1 on input, syntax or import errors, including cycles
 and excessive nesting. It exits with 2 for incorrect usage or exhausted
 storage. The Rust loader shares the depth limit and allocates its module
 tables dynamically.
+
+## Index project symbols
+
+`rakitc --emit symbols` uses the same loader as `--emit deps`. After
+resolving a module, the loader passes its declarations to the
+[outline renderer](../src/tree.rs) before merging them into the program.
+Each declaration already has a qualified name. Subtracting the module's
+source base from the name span gives a half-open range in the original
+file. The range covers only the identifier. The module path in the
+listing is the path used to import the file, independent of aliases.
+
+Each local module appears once, after its dependencies. The entry file
+comes last and its declarations have no prefix. Within a file, public
+and private declarations appear in source order. An entry with no local
+imports has the same listing as `--emit outline`. Embedded standard
+modules participate in resolution and have no rows in the listing.
+
+The [standalone symbol tool](../examples/lexer/symbols.rakit) shares the
+Rakit project loader and its limits. It builds an [index](../examples/lexer/index.rakit)
+in two phases.
+
+1. For each file, save the declarations and their visibility. Use syntax
+   nodes to distinguish function calls, struct constructors, type
+   annotations and field expressions. When a field's base is an import
+   alias, the member can name a constant or a type in a layout query.
+   Resolve aliases to module IDs while the source is still available.
+   Save each requested member's name, byte offset and expected kind.
+2. After checking the graph for cycles, look up each request in the
+   target module's public declarations. A packed struct satisfies a
+   struct request. A user-defined function named `size_of`, `align_of`
+   or `offset_of` can also accept a constant as its first argument.
+   A missing, private or wrong-kind member produces a diagnostic before
+   the tool writes any listing.
+
+The index holds 8,192 records and 65,536 bytes of identifier text across
+the project. Each declaration and each recorded use of a local import
+counts separately. The tool exits with 2 if either table fills and
+another record or byte is needed. Syntax, graph and reference errors
+return 1. The tool skips standard library member lookup, local scope
+checks and type checking. The Rust compiler remains responsible for
+full name resolution and program validation.
 
 ## Loading and resolving imports
 
@@ -623,6 +667,14 @@ access through the parent slice for the duration of that borrow.
 
 ## Byte literals and process arguments
 
+The lexer decodes a [byte literal](language-v0.1.md#byte-literals) once
+and stores its value in `Kind::Byte`. Both the token and the source span
+preserve the spelling. For example, `b'\x41'` gives an AST line of
+`byte b'\x41'` and an IR constant of type `u8` with value 65. The
+constant evaluator and the expression checker both use that fixed type
+when inferring the width of a neighboring integer literal. The scanner
+written in Rakit uses these literals to recognize punctuation and escapes.
+
 A text literal in a value position produces a read-only `&[u8]`. The
 `Bytes` instruction stores a pointer to the literal in `.rodata` and its
 UTF-8 byte length in a slice slot. For example, `"Aλ\0"` occupies four
@@ -858,6 +910,8 @@ values inside Rakit before reducing the outcome to a small exit code.
 | [Cast tests](../tests/casts.rs) | All 64 integer type pairs, boundary values, traps and single evaluation |
 | [Module tests](../tests/modules.rs) | Import resolution, aliases, visibility, cycles and diagnostic locations |
 | [Dependency tests](../tests/dependencies.rs) | Traversal order, shared imports, cycles, depth, storage limits and output on failure |
+| [Project symbols](../tests/symbols.rs) | Qualified names, file-relative spans, export visibility, layout queries and table limits |
+| [Byte literals](../tests/byte_literals.rs) | Printable ASCII, all 256 hexadecimal values, malformed escapes, inferred widths, casts and traps |
 | [Range loops](../tests/ranges.rs) | All integer widths, evaluation order, scope, nested loops and cleanup on early exits |
 | [Slice tests](../tests/slices.rs) | Repeated arrays, range checks, nested borrows and register limits |
 | [Struct array tests](../tests/struct_arrays.rs) | Padded and packed strides, field borrows, moves, indexed replacement and frame limits |
@@ -865,28 +919,28 @@ values inside Rakit before reducing the outcome to a small exit code.
 | [Outline tests](../tests/outline.rs) | Source ordering, UTF-8 byte ranges, module boundaries and diagnostics without a native toolchain |
 | [Compound assignments](../tests/updates.rs) | Integer widths, target evaluation order, aliasing, bounds and arithmetic traps |
 | [Syntax trees](../tests/ast.rs) | Source order, precedence, aliases, typed bindings, nested expressions and failed output replacement |
-| [Frontend comparison](../tests/lexer_parity.rs) | Match tokens, declarations, trees and dependencies in both implementations and exercise malformed input, nesting and capacity limits |
+| [Frontend comparison](../tests/lexer_parity.rs) | Match tokens, declarations, trees, dependencies and symbols in both implementations and exercise malformed input, nesting and capacity limits |
 | [Stream tests](../tests/streams.rs) | Binary data, partial reads, EOF, empty buffers and descriptor failures |
 | [Process tests](../tests/process.rs) | Byte literals, argument indexing, non-UTF-8 arguments and standard error |
 | [File tests](../tests/files.rs) | Binary file reads, path validation, descriptor errors and short reads |
 | [Directory-relative reads](../tests/open_child.rs) | Component validation, descriptor ownership, symlinks and special files |
 | [File output tests](../tests/file_output.rs) | Exclusive creation, append, copy, rejected paths and error handling |
 | [Deferred call tests](../tests/defer.rs) | Capture order, borrows, loop exits, traps and shared cleanup paths |
-| [Example tool tests](../tests/tools.rs) | Stream processing, decimal parsing, copying files and appending logs |
+| [Example tool tests](../tests/tools.rs) | Stream processing, hexadecimal encoding and decoding, decimal parsing, copying files and appending logs |
 | [Command-line tests](../tests/cli.rs) | Text output without external tools, source preservation, errors and temporary files |
 | [Native tests](../tests/native.rs) | ELF execution, integer widths, shifts, struct layout, recursion, loops, mixed arguments, borrowing, traps and exact output |
 
 ## Self-hosting plan
 
-1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.11 includes a
-   standalone [lexer](../examples/lexer/scan.rakit),
-   [parser](../examples/lexer/syntax.rakit) and
-   [dependency tool](../examples/lexer/deps.rakit) written in Rakit.
-   They can parse their own source files and list their transitive imports.
+1. **Stage 0, current.** Build `rakitc` from Rust. Version 0.0.12 includes
+   a standalone [lexer](../examples/lexer/scan.rakit),
+   [parser](../examples/lexer/syntax.rakit), [project loader](../examples/lexer/project.rakit)
+   and [symbol index](../examples/lexer/index.rakit) written in Rakit.
+   They can parse their own sources and check references to local exports.
    The compiler uses the Rust implementations.
-2. **Stage 1, planned.** Support larger inputs and retain declarations
-   across modules in the Rakit frontend. Implement name resolution,
-   type checking, IR generation and the backend in Rakit. Build that
+2. **Stage 1, planned.** Support larger inputs, retain signatures and
+   resolve local bindings and standard library members in Rakit.
+   Implement type checking, IR generation and the backend. Build that
    compiler with Stage 0 and run the same accepted and rejected programs
    through both compilers.
 3. **Stage 2, planned.** Use the Stage 1 binary to rebuild its Rakit sources.

@@ -648,6 +648,9 @@ impl<'s> Parser<'s, '_> {
             return Err(self.expected("an expression"));
         }
         self.pos += 1;
+        if let Kind::Byte(value) = token.kind {
+            return Ok((ExprKind::Byte(value), 1));
+        }
         match token.text {
             "(" => {
                 let (inner, height) = self.expr(0, depth + 1)?;
@@ -944,6 +947,13 @@ mod tests {
         };
         assert_eq!(op, expected);
         (*left, *right)
+    }
+
+    #[test]
+    fn byte_values_stay_distinct_from_untyped_integer_literals() {
+        let (left, right) = binary(returned(r"(b'\x41') + 0x41"), Binary::Add);
+        assert!(matches!(left.kind, ExprKind::Byte(b'A')));
+        assert!(matches!(right.kind, ExprKind::Int(65)));
     }
 
     #[test]

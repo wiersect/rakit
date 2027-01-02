@@ -377,6 +377,7 @@ impl<'a> Checker<'a> {
     fn hint(&self, expr: &Expr) -> Option<Type> {
         match &expr.kind {
             ExprKind::Int(_) => None,
+            ExprKind::Byte(_) => Some(Type::U8),
             ExprKind::Bool(_) | ExprKind::Unary(Unary::Not, _) | ExprKind::Logical(..) => {
                 Some(Type::Bool)
             }
@@ -475,6 +476,7 @@ impl<'a> Checker<'a> {
         let span = expr.span;
         let slot = match &expr.kind {
             ExprKind::Int(n) => self.integer(*n, false, expected, span)?,
+            ExprKind::Byte(value) => self.constant(Type::U8, u64::from(*value)),
             ExprKind::Bool(value) => self.constant(Type::Bool, u64::from(*value)),
             ExprKind::Struct(..) => {
                 return Err(Diagnostic::new(

@@ -1,6 +1,6 @@
 # Rakit
 
-**Bootstrap compiler 0.0.11** · Linux x86-64 · Source files use `.rakit`
+**Bootstrap compiler 0.0.12** · Linux x86-64 · Source files use `.rakit`
 
 Rakit is a small, statically typed systems language. You can inspect the typed
 operations and the x86-64 instructions behind a program, then build a native ELF
@@ -46,9 +46,85 @@ fn main() -> i32 {
 }
 ```
 
-## What's new in 0.0.11
+## What's new in 0.0.12
 
-### Loop over an integer range
+### Write a single byte
+
+A [byte literal](docs/language-v0.1.md#byte-literals) has type `u8`.
+Use printable ASCII such as `b'A'`, an escape such as `b'\n'`, or
+two hexadecimal digits such as `b'\xFF'`. The following program prints
+`42` by converting two ASCII digits to numbers.
+
+```rakit
+fn main() -> i32 {
+    let digits = "42"
+    let tens = digits[0] - b'0'
+    let ones = digits[1] - b'0'
+    io.println(tens * 10 + ones)
+    return 0
+}
+```
+
+The [hex utility](examples/hex.rakit) converts a stream of bytes to
+uppercase hexadecimal and back. Run these commands to encode a line of
+text, then decode a sequence of hexadecimal pairs.
+
+```sh
+./bin/rakitc examples/hex.rakit -o hex
+printf 'Rakit\n' | ./hex
+printf '52 61 6b 69 74 0a' | ./hex -d
+```
+
+```text
+52616B69740A
+Rakit
+```
+
+Encoding adds a final newline. Decoding ignores ASCII whitespace and
+accepts either case. If a digit is invalid or a pair is incomplete,
+`hex -d` writes the complete pairs before the error and exits with 1.
+
+### Find declarations across a project
+
+`--emit symbols` lists constants, structs and functions in local modules
+and the entry file. Use it to find the declaration behind an import alias.
+
+```sh
+./bin/rakitc --emit symbols examples/telemetry/main.rakit
+```
+
+```text
+27..35 pub const sensors.scale.MAX_CODE
+67..79 pub const sensors.scale.REFERENCE_MV
+104..111 pub struct sensors.scale.Reading
+235..245 pub fn sensors.scale.millivolts
+35..43 const MIDPOINT
+87..91 fn main
+```
+
+The [entry file](examples/telemetry/main.rakit) calls `adc.millivolts`.
+The listing uses the defining module's name, `sensors.scale`. Bytes
+235 through 244 in [scale.rakit](examples/telemetry/sensors/scale.rakit)
+spell `millivolts`. Each file starts counting at zero.
+
+The [Rakit symbol tool](examples/lexer/symbols.rakit) builds the same
+index and checks references to public functions, constants and structs
+in local imports. Compare the two listings for the tool's own sources.
+
+```sh
+./bin/rakitc examples/lexer/symbols.rakit -o symbols
+demo=$(mktemp -d)
+./bin/rakitc --emit symbols examples/lexer/symbols.rakit -o "$demo/rust.txt"
+./symbols examples/lexer/symbols.rakit > "$demo/rakit.txt"
+diff -u "$demo/rust.txt" "$demo/rakit.txt"
+```
+
+An empty diff means the listings match. Both tools omit embedded standard
+modules. The standalone tool has [fixed storage limits](docs/compiler.md#index-project-symbols)
+and leaves standard library exports, local scopes, types and borrows to
+the Rust compiler. Use `rakitc --check` to validate the whole program.
+
+## Loop over an integer range
 
 Use `for i in 0..samples.len` to visit each valid index. This program
 prints `42`.
@@ -70,10 +146,7 @@ once, from left to right. The counter starts at the lower bound and stops
 before the upper bound. Use `continue` to advance or `break` to exit.
 Both run any deferred calls for the scopes they leave.
 
-**Upgrading from 0.0.10** · Rename identifiers called `for` or `in`.
-Both words are now reserved.
-
-### List module dependencies
+## List module dependencies
 
 Use `--emit deps` to see which modules a program needs. For example,
 the [telemetry program](examples/telemetry/main.rakit) imports a sensor
@@ -224,9 +297,9 @@ index points to the final byte, `&&` skips the read of the next byte.
 fn inspect(data: &[u8], i: i32) -> i32 {
     if i < 0 || i >= data.len {
         io.println("missing")
-    } else if data[i] == 13 && i + 1 < data.len && data[i + 1] == 10 {
+    } else if data[i] == b'\r' && i + 1 < data.len && data[i + 1] == b'\n' {
         io.println("CRLF")
-    } else if data[i] == 13 {
+    } else if data[i] == b'\r' {
         io.println("CR")
     } else {
         io.println("other")
@@ -709,7 +782,9 @@ fn elapsed(start: u32, end: u32) -> u32 {
 
 | Complete program | What it exercises | Exit status |
 | --- | --- | ---: |
+| [hex.rakit](examples/hex.rakit) | Encode bytes as hex or decode pairs with `-d` | 0 on success, 1 for malformed hex, 2 for usage |
 | [freq.rakit](examples/freq.rakit) | Count byte frequencies with indexed compound assignment | 0 |
+| [lexer/symbols.rakit](examples/lexer/symbols.rakit) | Index a project and check references to local exports | 0 on success, 1 for input or import errors, 2 for usage or storage limits |
 | [lexer/deps.rakit](examples/lexer/deps.rakit) | Read a project and list its dependencies in load order | 0 on success, 1 for invalid input or imports, 2 for usage or storage limits |
 | [lexer/ast.rakit](examples/lexer/ast.rakit) | Parse a file and walk the retained syntax tree | 0 on success, 1 for invalid input, 2 for capacity limits |
 | [lexer/outline.rakit](examples/lexer/outline.rakit) | Parse a single file and list declarations in source order | 0 on success, 1 for invalid syntax or input, 2 for capacity limits |
@@ -742,6 +817,7 @@ rakitc [OPTIONS] <FILE.rakit>
 | `--check` | Validate types, control flow, moves and borrows without writing a file |
 | `--emit tokens` | List byte ranges, kinds and spelling for the entry file without parsing or loading imports |
 | `--emit deps` | List each imported module once in dependency order, excluding the entry file |
+| `--emit symbols` | List local project declarations with qualified names and file-relative byte ranges |
 | `--emit outline` | Parse the file and its imports, then list declarations from the entry file in source order |
 | `--emit ast` | Print the entry file's syntax tree after parsing and import resolution |
 | `--emit layout` | Print struct sizes, alignment and byte offsets in declaration order |
@@ -785,7 +861,7 @@ or external tools are unavailable. To run every test, use Linux x86-64 with
 
 ## Current boundary
 
-Version 0.0.11 supports multi-file programs with integer and boolean values,
+Version 0.0.12 supports multi-file programs with integer and boolean values,
 compile-time constants, mutable locals, fixed arrays of scalars or structs, scoped
 references, borrowed slices, functions, recursion, branches, loops,
 deferred calls, command-line arguments, standard streams and file I/O.

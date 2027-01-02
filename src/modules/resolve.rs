@@ -208,7 +208,7 @@ impl Scope<'_> {
             | Deref(value)
             | Unary(_, value)
             | Cast(value, _) => self.expression(value)?,
-            SizeOf(_) | AlignOf(_) | OffsetOf(..) | Text(_) | Int(_) | Bool(_) => {}
+            SizeOf(_) | AlignOf(_) | OffsetOf(..) | Text(_) | Byte(_) | Int(_) | Bool(_) => {}
         }
         Ok(())
     }

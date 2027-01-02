@@ -11,10 +11,14 @@ pub struct Module {
     limit: i32,
     depth: i32,
     standard: bool,
+    // In symbol mode, definitions precede pending references in each file.
+    begin: i32,
+    refs: i32,
+    finish: i32,
 }
 
-// Alias offsets refer to the source of the importing module. They are used
-// only to detect duplicates before its source buffer is reused.
+// Alias offsets refer to the source of the importing module. Resolve
+// references and check for duplicates before reusing its source buffer.
 pub struct Edge {
     target: i32,
     start: i32,
@@ -22,6 +26,10 @@ pub struct Edge {
 }
 
 pub struct State {
+    root: i32,
+    symbols: bool,
+    records: i32,
+    stored: i32,
     total: i32,
     used: i32,
     edges: i32,
@@ -87,7 +95,7 @@ pub fn connect(s: &mut State, modules: &mut [Module; 256], edges: &mut [Edge; 40
         }
         for i in tokens[j].start..tokens[j].end {
             path[length] = source[i]
-            if !embedded && source[i] == 46 { path[length] = 47 }
+            if !embedded && source[i] == b'.' { path[length] = b'/' }
             length += 1
         }
     }

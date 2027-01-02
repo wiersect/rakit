@@ -1,6 +1,6 @@
 # Rakit language specification
 
-**Version 0.1 draft** · **Reference compiler 0.0.11** · **Linux x86-64**
+**Version 0.1 draft** · **Reference compiler 0.0.12** · **Linux x86-64**
 
 The [executable core](#executable-core) describes programs accepted by
 `rakitc` today. The [memory and safety proposal](#memory-and-safety-proposal)
@@ -33,8 +33,9 @@ starts a comment, while `/=` assigns a quotient.
 
 Quoted characters are literal tokens. Braces indicate repetition and
 square brackets indicate optional syntax. The lexical rules above define
-`name`, `decimal` and `hex`. See [text literals](#text-literals) for
-`text`. The type and storage rules below further restrict expressions.
+`name`, `decimal` and `hex`. See [byte literals](#byte-literals) for
+`byte` and [text literals](#text-literals) for `text`. The type and
+storage rules below further restrict expressions.
 
 ```ebnf
 module      = { import }, { declaration } ;
@@ -79,7 +80,7 @@ cast        = unary, { "as", integer } ;
 unary       = ( "-" | "!" | "~" | "*" | "&", [ "mut" ] ), unary | postfix ;
 postfix     = primary, { "[", ( expression | range ), "]" | ".", name } ;
 range       = [ expression ], "..", [ expression ] ;
-primary     = decimal | hex | text | "true" | "false" | qualified | call | layout
+primary     = decimal | hex | byte | text | "true" | "false" | qualified | call | layout
             | "[", arguments, "]" | "[", expression, ";", decimal, "]"
             | "(", expression, ")"
             | qualified, "{", init, { ",", init }, [ "," ], "}"
@@ -365,6 +366,41 @@ Decimal and hex literals denote magnitudes. The compiler checks that a
 literal, including a leading minus when present, fits the selected type.
 For example, `let low: i8 = -128` and `let mask: u8 = 0xff` are valid.
 The initializer in `let x: i8 = 0xff` is 255 and exceeds the signed range.
+
+### Byte literals
+
+A byte literal has type `u8`. For example, `b'A'` represents 65. The
+lowercase `b` must immediately precede the opening single quote.
+Elsewhere `b` remains a valid name.
+The quotes enclose exactly one printable ASCII character from
+space through `~` (0x20 through 0x7E), or one escape. A single quote
+and a backslash must be escaped.
+
+| Escape | Byte |
+| --- | --- |
+| `\'`, `\"`, `\\` | Single quote, double quote, backslash |
+| `\n`, `\r`, `\t`, `\0` | Line feed, carriage return, tab, null byte |
+| `\xHH` | Any byte from 0 through 255, using a lowercase `x` and exactly two hexadecimal digits of either case |
+
+For example, `b'\xFF'` represents 255. A character such as `é` takes
+two UTF-8 bytes. Write `[b'\xc3', b'\xa9']` for the byte array or `"é"`
+for a [text slice](#text-literals).
+
+The type stays `u8` in constant expressions and function bodies.
+In `b'A' + 1` the integer literal takes type `u8`. Use `b'A' as i32` to
+widen the value. Array lengths and repeat counts require decimal literals.
+
+```rakit
+fn main() -> i32 {
+    let message = [b'O', b'K', b'\n']
+    io.write(&message[..])
+    io.println(b'K')
+    return 0
+}
+```
+
+`io.write` sends the three bytes to standard output, producing `OK` and
+a line feed. `io.println` prints the numeric value `75` on the next line.
 
 ### Checked integer casts
 
@@ -748,9 +784,9 @@ The compiler checks types, moves and borrows on both sides.
 
 ```rakit
 fn classify(input: &[u8]) -> i32 {
-    if input.len == 0 || input[0] != 47 {
+    if input.len == 0 || input[0] != b'/' {
         return 0
-    } else if input.len >= 2 && input[1] == 47 {
+    } else if input.len >= 2 && input[1] == b'/' {
         return 2
     } else {
         return 1
@@ -766,7 +802,7 @@ fn main() -> i32 {
 ```
 
 The example prints `0`, `1` and `2` on separate lines. The length checks
-guard both indexing operations. The decimal byte value 47 denotes `/`.
+guard both indexing operations.
 
 Ordinary arithmetic checks overflow in every build. Signed division
 truncates toward zero. A nonzero remainder has the dividend's sign.
@@ -811,7 +847,7 @@ convention.
 
 ## Memory and safety proposal
 
-**Draft only.** These features remain outside compiler 0.0.11.
+**Draft only.** These features remain outside compiler 0.0.12.
 
 Dynamic allocation would require an explicit allocator, a fallible result and
 destruction rules for every path out of a scope.

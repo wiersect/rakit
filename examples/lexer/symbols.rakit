@@ -1,0 +1,5 @@
+import project
+
+fn main() -> i32 {
+    return project.run(true)
+}

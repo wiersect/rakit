@@ -1,0 +1,71 @@
+import std.ascii
+import std.bytes
+import std.env
+
+fn encode() -> i32 {
+    let digits = "0123456789ABCDEF"
+    var input: [u8; 4096] = [0; 4096]
+    var output: [u8; 8192] = [0; 8192]
+    while true {
+        let n = io.read(&mut input[..])
+        if n == 0 { break }
+        for i in 0..n {
+            let byte = input[i] as u32
+            output[2 * i] = digits[byte >> 4]
+            output[2 * i + 1] = digits[byte & 15]
+        }
+        io.write(&output[..2 * n])
+    }
+    io.write("\n")
+    return 0
+}
+
+fn digit(byte: u8) -> i32 {
+    if ascii.is_digit(byte) { return (byte - b'0') as i32 }
+    let lower = ascii.to_lower(byte)
+    if lower >= b'a' && lower <= b'f' { return (lower - b'a' + 10) as i32 }
+    return -1
+}
+
+// Keep the high digit across reads. On error the output contains every
+// complete pair before the first invalid or incomplete pair.
+fn decode() -> i32 {
+    var buffer: [u8; 4096] = [0; 4096]
+    var high = -1
+    while true {
+        let n = io.read(&mut buffer[..])
+        if n == 0 { break }
+        var used = 0
+        for i in 0..n {
+            let byte = buffer[i]
+            if ascii.is_space(byte) { continue }
+            let value = digit(byte)
+            if value < 0 {
+                io.write(&buffer[..used])
+                io.write_err("Invalid hex digit\n")
+                return 1
+            }
+            if high < 0 {
+                high = value
+            } else {
+                // Decoding in place only overwrites bytes already read.
+                buffer[used] = ((high << 4) | value) as u8
+                used += 1
+                high = -1
+            }
+        }
+        io.write(&buffer[..used])
+    }
+    if high >= 0 {
+        io.write_err("Incomplete hex pair\n")
+        return 1
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    if env.arg_count() == 1 { return encode() }
+    if env.arg_count() == 2 && bytes.equal(env.arg(1), "-d") { return decode() }
+    io.write_err("Usage: hex [-d]\n")
+    return 2
+}

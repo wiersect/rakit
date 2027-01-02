@@ -5,13 +5,17 @@ import tags
 import tree
 import render
 
-// Emit the byte range of the name, then the declaration header.
-// Imports and function bodies have already been parsed.
-fn print_entry(source: &[u8], tokens: &[scan.Token], start: i32) -> i32 {
+pub fn declaration_name(source: &[u8], tokens: &[scan.Token], start: i32) -> i32 {
     var last = start
     if tags.classify(source, &tokens[last]) == tags.PUB { last += 1 }
     if tags.classify(source, &tokens[last]) == tags.PACKED { last += 1 }
-    last += 1
+    return last + 1
+}
+
+// Emit the byte range of the name, then the declaration header.
+// Imports and function bodies have already been parsed.
+fn print_entry(source: &[u8], tokens: &[scan.Token], start: i32) -> i32 {
+    let last = declaration_name(source, tokens, start)
     input.write_offset(tokens[last].start, false)
     io.write("..")
     input.write_offset(tokens[last].end, false)

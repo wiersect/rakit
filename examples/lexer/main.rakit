@@ -8,6 +8,7 @@ fn print_token(src: &[u8], token: &scan.Token) -> i32 {
     if token.kind == scan.KEYWORD { io.write(" keyword ") }
     if token.kind == scan.NAME { io.write(" name ") }
     if token.kind == scan.INTEGER { io.write(" integer ") }
+    if token.kind == scan.BYTE { io.write(" byte ") }
     if token.kind == scan.TEXT { io.write(" text ") }
     if token.kind == scan.SYMBOL { io.write(" symbol ") }
     io.println(&src[token.start..token.end])

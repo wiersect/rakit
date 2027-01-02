@@ -1,4 +1,4 @@
-//! Source-oriented views of the resolved entry module. The AST determines
+//! Source-oriented views of resolved modules. The AST determines
 //! the tree shape. Tokens recover aliases and literal spellings that the
 //! parser and name resolver otherwise normalize.
 use crate::ast::{
@@ -44,16 +44,24 @@ fn declarations(module: &Module, end: usize) -> Vec<Declaration<'_>> {
 
 pub fn outline(module: &Module, end: usize) -> String {
     let mut output = String::new();
+    write_outline(&mut output, module, end, 0);
+    output
+}
+
+// A freshly resolved module has fully qualified names and global spans.
+// Subtract its source base to report file-local byte positions.
+pub fn write_outline(output: &mut String, module: &Module, end: usize, base: usize) {
     for entry in declarations(module, end) {
         let (name, visibility, kind) = entry.header();
         writeln!(
             output,
             "{}..{} {visibility}{kind} {}",
-            name.span.start, name.span.end, name.text
+            name.span.start - base,
+            name.span.end - base,
+            name.text
         )
         .unwrap();
     }
-    output
 }
 
 pub fn render(module: &Module, end: usize, tokens: &[Token<'_>]) -> String {
@@ -221,6 +229,7 @@ impl<'a> Tree<'a> {
         let child = depth + 1;
         match &expr.kind {
             Int(_) => self.line(depth, format_args!("integer {first}")),
+            Byte(_) => self.line(depth, format_args!("byte {first}")),
             Bool(_) => self.line(depth, format_args!("bool {first}")),
             Text(_) => self.line(depth, format_args!("text {first}")),
             Var(_) => self.name(depth, tokens),

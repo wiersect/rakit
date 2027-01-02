@@ -43,3 +43,7 @@
 /freq
 /examples/lexer/deps
 /deps
+/examples/lexer/symbols
+/symbols
+/examples/hex
+/hex

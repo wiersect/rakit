@@ -12,7 +12,7 @@ Usage: rakitc [OPTIONS] <FILE.rakit>
 By default, build a Linux x86-64 executable beside the source file.
 
   --check             Check the program without writing output
-  --emit MODE         Output tokens, deps, outline, ast, layout, ir, asm, or exe (default)
+  --emit MODE         Output tokens, deps, symbols, outline, ast, layout, ir, asm, or exe (default)
   -o PATH             Set the output path (text defaults to standard output)
   -h, --help          Print this help
   -V, --version       Print the compiler version";
@@ -22,6 +22,7 @@ enum Mode {
     Check,
     Tokens,
     Deps,
+    Symbols,
     Outline,
     Ast,
     Layout,
@@ -68,6 +69,7 @@ fn run() -> Result<(), String> {
                     match args.next().as_deref().and_then(OsStr::to_str) {
                         Some("tokens") => Mode::Tokens,
                         Some("deps") => Mode::Deps,
+                        Some("symbols") => Mode::Symbols,
                         Some("outline") => Mode::Outline,
                         Some("ast") => Mode::Ast,
                         Some("layout") => Mode::Layout,
@@ -75,7 +77,7 @@ fn run() -> Result<(), String> {
                         Some("asm") => Mode::Asm,
                         Some("exe") => Mode::Exe,
                         _ => return Err(
-                            "error: --emit expects tokens, deps, outline, ast, layout, ir, asm, or exe"
+                            "error: --emit expects tokens, deps, symbols, outline, ast, layout, ir, asm, or exe"
                                 .into(),
                         ),
                     }
@@ -120,6 +122,7 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         Mode::Deps => rakitc::dependencies_file(&input)?,
+        Mode::Symbols => rakitc::symbols_file(&input)?,
         Mode::Outline => rakitc::outline_file(&input)?,
         Mode::Ast => rakitc::ast_file(&input)?,
         Mode::Ir => rakitc::compile_file(&input)?.ir(),

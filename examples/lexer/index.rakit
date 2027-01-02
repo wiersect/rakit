@@ -1,0 +1,187 @@
+import graph
+import input
+import scan
+import tags
+import tree
+import std.bytes
+
+// A definition has target -1. A reference stores the module selected by
+// its local alias, so aliases never appear in the project-wide listing.
+pub struct Symbol {
+    offset: i32,
+    start: i32,
+    end: i32,
+    target: i32,
+    kind: u8,
+    exported: bool,
+}
+
+pub struct Binding {
+    target: i32,
+    kind: u8,
+    exported: bool,
+}
+
+// A layout query can also be a user-defined call. Only then may a
+// qualified first argument denote either a struct or a constant.
+pub const TYPE_OR_VALUE: u8 = 1
+
+fn field_kind(src: &[u8; 65536], tokens: &[scan.Token; 8192],
+              nodes: &[tree.Node; 8193], alias: i32, count: i32) -> u8 {
+    if alias < 2 || alias + 3 >= count { return tags.CONST }
+    let call = alias - 2
+    if nodes[call].kind != tree.CALL || nodes[call].end != call + 1 { return tags.CONST }
+    let after = src[tokens[alias + 3].start]
+    if after != b')' && after != b',' { return tags.CONST }
+    let name = &src[tokens[call].start..tokens[call].end]
+    if !bytes.equal(name, "size_of") && !bytes.equal(name, "align_of")
+        && !bytes.equal(name, "offset_of") { return tags.CONST }
+    var id = nodes[tree.MODULE].first
+    while id >= 0 {
+        if nodes[id].kind == tree.HEADER {
+            var keyword = id
+            if tags.classify(&src[..], &tokens[id]) == tags.PUB { keyword += 1 }
+            if tags.classify(&src[..], &tokens[keyword]) == tags.FN {
+                let token = &tokens[keyword + 1]
+                if bytes.equal(name, &src[token.start..token.end]) { return TYPE_OR_VALUE }
+            }
+        }
+        id = nodes[id].next
+    }
+    return tags.STRUCT
+}
+
+// Mark the alias token of each qualified reference with its expected kind.
+// Only imports can turn an ordinary field access into a constant reference.
+pub fn references(src: &[u8; 65536], tokens: &[scan.Token; 8192], nodes: &[tree.Node; 8193],
+                  count: i32, roles: &mut [u8; 8192]) -> i32 {
+    for i in 0..count {
+        let node = &nodes[i]
+        if node.kind == tree.HEADER {
+            // Dots in parameter, return and binding annotations qualify types.
+            for j in i + 1..node.end {
+                if src[tokens[j].start] == b'.' { roles[j - 1] = tags.STRUCT }
+            }
+        } else if node.kind == tree.FIELD && i >= 2 && node.first == i - 2 && nodes[i - 2].kind == tree.NAME {
+            roles[i - 2] = field_kind(src, tokens, nodes, i - 2, count)
+        } else if node.end == i + 3 {
+            if node.kind == tree.CALL { roles[i] = tags.FN }
+            if node.kind == tree.STRUCT { roles[i] = tags.STRUCT }
+        }
+    }
+    return 0
+}
+
+// Edge names are offsets in this source and expire after the file is parsed.
+pub fn lookup(module: &graph.Module, edges: &mut [graph.Edge; 4096],
+              src: &[u8; 65536], token: &scan.Token) -> i32 {
+    let alias = &src[token.start..token.end]
+    for i in module.first..module.limit {
+        if bytes.equal(alias, &src[edges[i].start..edges[i].end]) {
+            return edges[i].target
+        }
+    }
+    return -1
+}
+
+pub fn save(s: &mut graph.State, items: &mut [Symbol; 8192], pool: &mut [u8; 65536],
+            src: &[u8; 65536], token: &scan.Token, binding: &Binding) -> bool {
+    let size = token.end - token.start
+    if s.records == items.len || size > pool.len - s.stored {
+        io.write_err("Symbol storage exhausted\n")
+        return false
+    }
+    let start = s.stored
+    for i in 0..size { pool[start + i] = src[token.start + i] }
+    s.stored += size
+    items[s.records] = Symbol {
+        offset: token.start, start: start, end: s.stored,
+        target: binding.target, kind: binding.kind, exported: binding.exported,
+    }
+    s.records += 1
+    return true
+}
+
+fn exported(module: &graph.Module, items: &[Symbol; 8192],
+            pool: &[u8; 65536], request: &Symbol) -> bool {
+    for i in module.begin..module.refs {
+        let item = &items[i]
+        if !item.exported { continue }
+        var kind = item.kind
+        if kind == tags.PACKED { kind = tags.STRUCT }
+        if request.kind == TYPE_OR_VALUE {
+            if kind != tags.STRUCT && kind != tags.CONST { continue }
+        } else if kind != request.kind {
+            continue
+        }
+        if bytes.equal(&pool[item.start..item.end], &pool[request.start..request.end]) {
+            return true
+        }
+    }
+    return false
+}
+
+// All definitions are known before any lookup, independent of discovery order.
+pub fn resolve(modules: &[graph.Module; 256], paths: &[u8; 65536], items: &[Symbol; 8192],
+               pool: &[u8; 65536], total: i32) -> bool {
+    for id in 0..total {
+        for i in modules[id].refs..modules[id].finish {
+            let request = &items[i]
+            let target = &modules[request.target]
+            if exported(target, items, pool, request) { continue }
+            io.write_err(&paths[modules[id].start..modules[id].end])
+            io.write_err(" at byte ")
+            input.write_offset(request.offset, true)
+            io.write_err(" used ")
+            io.write_err(&pool[request.start..request.end])
+            if request.kind == tags.FN {
+                io.write_err(" as a public function of ")
+            } else if request.kind == tags.CONST {
+                io.write_err(" as a public constant of ")
+            } else if request.kind == TYPE_OR_VALUE {
+                io.write_err(" as a public struct or constant of ")
+            } else {
+                io.write_err(" as a public struct of ")
+            }
+            io.write_err(&paths[target.start..target.end])
+            io.write_err(", but no such export exists\n")
+            return false
+        }
+    }
+    return true
+}
+
+pub fn show(module: &graph.Module, paths: &[u8; 65536], items: &[Symbol; 8192],
+            pool: &[u8; 65536], entry: bool) -> i32 {
+    var prefix: [u8; 4096] = [0; 4096]
+    var length = 0
+    if !entry {
+        // Convert the normalized path back to a dotted module prefix.
+        for i in module.start..module.end - 6 {
+            prefix[length] = paths[i]
+            if paths[i] == b'/' { prefix[length] = b'.' }
+            length += 1
+        }
+        prefix[length] = b'.'
+        length += 1
+    }
+    for i in module.begin..module.refs {
+        let item = &items[i]
+        input.write_offset(item.offset, false)
+        io.write("..")
+        input.write_offset(item.offset + (item.end - item.start), false)
+        if item.exported { io.write(" pub") }
+        if item.kind == tags.FN {
+            io.write(" fn ")
+        } else if item.kind == tags.CONST {
+            io.write(" const ")
+        } else if item.kind == tags.PACKED {
+            io.write(" packed struct ")
+        } else {
+            io.write(" struct ")
+        }
+        io.write(&prefix[..length])
+        io.println(&pool[item.start..item.end])
+    }
+    return 0
+}
